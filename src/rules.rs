@@ -1,0 +1,1922 @@
+//! The rule engine — the corpus's review standards as deterministic checks.
+//!
+//! Every rule traces back to a standard in the source corpus (see `source` on
+//! each [`RuleDef`] and `ATTRIBUTION.md`). Scanners are plain text analysis:
+//! no regex, no vibes — same input, same findings.
+//!
+//! Severities follow the corpus's own language:
+//! - **error** — its "never" rules (`Never ease-in on UI`, `Never scale(0)`);
+//! - **warning** — "is a finding" rules and budget breaches;
+//! - **info** — advisory smells (reported with `strict`).
+//!
+//! Sanctioned exceptions are encoded, not guessed: `clip-path` ("the sanctioned
+//! fourth"), measured `height` for accordions, modals exempt from the
+//! trigger-origin rule ("do not report it"), Sonner's 400ms `ease` toast, the
+//! picker highlight `width` transition, hold-to-confirm's deliberate 2s
+//! `linear` fill, marketing motion, and `:active` press feedback (no hover
+//! gating needed).
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Severity::Error => "❌",
+            Severity::Warning => "⚠️",
+            Severity::Info => "ℹ️",
+        }
+    }
+}
+
+/// A raw hit inside one file, before it becomes a [`Finding`].
+pub struct Hit {
+    /// 1-based line.
+    pub line: usize,
+    pub excerpt: String,
+    /// Per-hit message override (else the rule's generic message).
+    pub message: Option<String>,
+    /// Per-hit severity override (else the rule's severity).
+    pub severity: Option<Severity>,
+}
+
+pub struct RuleDef {
+    pub id: &'static str,
+    pub slug: &'static str,
+    pub severity: Severity,
+    pub title: &'static str,
+    pub message: &'static str,
+    pub fix: &'static str,
+    /// Where the rule comes from in the source corpus.
+    pub source: &'static str,
+    pub check: fn(&str) -> Vec<Hit>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Finding {
+    pub rule: String,
+    pub slug: String,
+    pub severity: Severity,
+    pub path: String,
+    pub line: usize,
+    pub excerpt: String,
+    pub message: String,
+    pub fix: String,
+}
+
+pub struct AuditInput {
+    pub path: String,
+    pub code: String,
+}
+
+pub struct AuditReport {
+    pub files: Vec<String>,
+    pub findings: Vec<Finding>,
+    pub counts: Value,
+}
+
+/// Scan one source (or several) and return structured findings.
+/// `strict` also reports `info`-level advisory findings.
+pub fn audit(inputs: &[AuditInput], strict: bool) -> AuditReport {
+    let mut findings = Vec::new();
+    let mut files = Vec::new();
+    for input in inputs {
+        files.push(input.path.clone());
+        for rule in RULES {
+            for hit in (rule.check)(&input.code) {
+                let severity = hit.severity.unwrap_or(rule.severity);
+                if severity == Severity::Info && !strict {
+                    continue;
+                }
+                findings.push(Finding {
+                    rule: rule.id.to_string(),
+                    slug: rule.slug.to_string(),
+                    severity,
+                    path: input.path.clone(),
+                    line: hit.line,
+                    excerpt: hit.excerpt,
+                    message: hit.message.unwrap_or_else(|| rule.message.to_string()),
+                    fix: rule.fix.to_string(),
+                });
+            }
+        }
+    }
+    findings.sort_by_key(|f| (f.path.clone(), f.line, f.rule.clone()));
+
+    let mut counts = json!({});
+    for f in &findings {
+        let obj = counts.as_object_mut().expect("counts is an object");
+        let e = obj.entry(f.severity.as_str()).or_insert(json!(0));
+        *e = json!(e.as_u64().unwrap_or(0) + 1);
+    }
+    AuditReport {
+        files,
+        findings,
+        counts,
+    }
+}
+
+pub fn catalog_markdown() -> String {
+    let mut out = format!("# tastemcp rule catalog ({} rules)\n\n", RULES.len());
+    out.push_str("| id | severity | rule | fix | source |\n| --- | --- | --- | --- | --- |\n");
+    for r in RULES {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            r.id,
+            r.severity.as_str(),
+            r.title,
+            r.fix.replace('|', "/"),
+            r.source
+        ));
+    }
+    out
+}
+
+// ----------------------------------------------------------- scan utils ----
+
+fn each_line(code: &str, mut f: impl FnMut(usize, &str)) {
+    for (i, line) in code.lines().enumerate() {
+        f(i + 1, line);
+    }
+}
+
+fn clip(s: &str) -> String {
+    let t = s.trim();
+    if t.len() > 100 {
+        format!("{}…", &t[..100.min(t.len())])
+    } else {
+        t.to_string()
+    }
+}
+
+fn hit(line: usize, text: &str) -> Hit {
+    Hit {
+        line,
+        excerpt: clip(text),
+        message: None,
+        severity: None,
+    }
+}
+
+fn hit_msg(line: usize, text: &str, message: String) -> Hit {
+    Hit {
+        line,
+        excerpt: clip(text),
+        message: Some(message),
+        severity: None,
+    }
+}
+
+fn hit_sev(line: usize, text: &str, message: String, severity: Severity) -> Hit {
+    Hit {
+        line,
+        excerpt: clip(text),
+        message: Some(message),
+        severity: Some(severity),
+    }
+}
+
+fn is_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') || t.starts_with("{/*")
+}
+
+fn lower(line: &str) -> String {
+    line.to_ascii_lowercase()
+}
+
+fn file_has(l: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| l.contains(n))
+}
+
+/// Do any lines in `±span` around `line_no` (1-based) contain one of the needles?
+fn near(code: &str, line_no: usize, span: usize, needles: &[&str]) -> bool {
+    let lo = line_no.saturating_sub(span + 1);
+    code.lines()
+        .skip(lo)
+        .take(span * 2 + 1)
+        .any(|l| file_has(&lower(l), needles))
+}
+
+/// Find every `name(` … `)` occurrence on a line and yield its args.
+fn fn_args<'a>(line: &'a str, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    let pat = format!("{name}(");
+    while let Some(idx) = rest.find(&pat) {
+        let after = &rest[idx + pat.len()..];
+        if let Some(end) = after.find(')') {
+            out.push(&after[..end]);
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn floats(args: &str) -> Option<Vec<f64>> {
+    let vals: Option<Vec<f64>> = args
+        .split(',')
+        .map(|p| p.trim().parse::<f64>().ok())
+        .collect();
+    vals.filter(|v| !v.is_empty())
+}
+
+/// Parse CSS times on a line into `(ms, raw)`.
+fn css_times(line: &str) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    let bytes: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            || (bytes[i] == '.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            let mut saw_dot = false;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == '.' && !saw_dot)) {
+                if bytes[i] == '.' {
+                    saw_dot = true;
+                }
+                i += 1;
+            }
+            let num: String = bytes[start..i].iter().collect();
+            let unit: String = bytes[i..(i + 2).min(bytes.len())].iter().collect();
+            if unit.starts_with("ms") {
+                if let Ok(v) = num.parse::<f64>() {
+                    out.push((v, format!("{num}ms")));
+                }
+            } else if unit.starts_with('s') && !unit.starts_with("st") {
+                if let Ok(v) = num.parse::<f64>() {
+                    out.push((v * 1000.0, format!("{num}s")));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_motion_line(l: &str) -> bool {
+    l.contains("transition")
+        || l.contains("animation")
+        || l.contains("animate")
+        || l.contains("@keyframes")
+        || l.contains("duration")
+        || l.contains("keyframes")
+        || l.contains("withtiming")
+        || l.contains("withspring")
+}
+
+/// The sanctioned curve set: the three core tokens + the recipe-level curves
+/// the corpus itself uses verbatim.
+const CANONICAL_BEZIERS: &[[f64; 4]] = &[
+    [0.23, 1.0, 0.32, 1.0],
+    [0.77, 0.0, 0.175, 1.0],
+    [0.32, 0.72, 0.0, 1.0],
+    [0.165, 0.84, 0.44, 1.0],
+    [0.645, 0.045, 0.355, 1.0],
+    [0.25, 1.0, 0.5, 1.0],
+];
+
+fn canonical_curve(vals: &[f64]) -> bool {
+    CANONICAL_BEZIERS
+        .iter()
+        .any(|c| vals.len() >= 4 && (0..4).all(|i| (vals[i] - c[i]).abs() < 0.001))
+}
+
+/// Documented exceptions to the 300ms UI ceiling.
+const CEILING_EXCEPT: &[&str] = &[
+    "modal", "dialog", "drawer", "sheet", "toast", "snackbar", "sonner",
+    "marketing", "reveal", "hero", "onboarding", "explanat", "hold", "confirm",
+    "waapi-reveal",
+];
+
+fn exception_nearby(code: &str, line_no: usize) -> bool {
+    // line, its neighbours, and the file as a whole (context travels)
+    let l = lower(code);
+    file_has(&l, &["modal", "drawer", "sheet", "toast", "dialog"])
+        || near(code, line_no, 3, CEILING_EXCEPT)
+}
+
+// ------------------------------------------------------ easing & timing ----
+
+fn check_ease_in(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if file_has(&l, &["easing.in(", "easing.in ("]) {
+            hits.push(hit_msg(n, line, "Easing.in(…) on UI — never ease-in: it starts slow, delaying the exact moment the user is watching".into()));
+            return;
+        }
+        let mut i = 0;
+        while let Some(pos) = l[i..].find("ease-in") {
+            let at = i + pos;
+            let after = &l[at + "ease-in".len()..];
+            i = at + 1;
+            if after.starts_with("-out") {
+                continue;
+            }
+            if is_motion_line(&l) || l.contains("cubic") {
+                hits.push(hit_msg(n, line, "ease-in on UI — ease-out at 200ms feels faster than ease-in at 200ms".into()));
+                break;
+            }
+        }
+    });
+    hits
+}
+
+fn check_weak_builtin_ease(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if !(l.contains("transition") || l.contains("animation")) || l.contains("var(--") {
+            return;
+        }
+        // the easing is conventionally the last token of the shorthand
+        let tokens: Vec<&str> = l.split_whitespace().collect();
+        let Some(&last) = tokens.last() else { return };
+        let last = last.trim_end_matches(';').trim_end_matches(',');
+        match last {
+            "ease-out" | "ease-in-out" => {
+                hits.push(hit_msg(n, line, format!("built-in `{last}` is too weak for a deliberate animation — use the token curve cubic-bezier(0.23, 1, 0.32, 1) / (0.77, 0, 0.175, 1) via var(--ease-*)")));
+            }
+            "ease" => {
+                // sanctioned: Sonner's 400ms toast; hover/color change
+                let toast_ok = l.contains("400ms") && file_has(&l, &["toast", "sonner"]);
+                let hover_ok = file_has(&l, &["color", "background"]) && !file_has(&l, &["transform", "opacity"]);
+                if !toast_ok && !hover_ok {
+                    hits.push(hit_msg(n, line, "bare `ease` on a deliberate animation — built-in easings are too weak (the 400ms Sonner toast is the named exception)".into()));
+                }
+            }
+            _ => {}
+        }
+    });
+    hits
+}
+
+fn check_invented_easing(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        for args in fn_args(&lower(line), "cubic-bezier") {
+            if let Some(vals) = floats(args) {
+                if !canonical_curve(&vals) {
+                    hits.push(hit_msg(n, line, format!("cubic-bezier({args}) is not in the token set — never invent curves (rules: no approximated values). Take them from `get_tokens` / easing.dev, or extend the tokens deliberately")));
+                }
+            }
+        }
+    });
+    hits
+}
+
+/// Documented per-element budgets (review-animations/STANDARDS.md).
+const ELEMENT_BUDGETS: &[(&str, f64, f64)] = &[
+    ("button", 100.0, 160.0),
+    ("press", 100.0, 160.0),
+    ("tooltip", 125.0, 200.0),
+    ("popover", 125.0, 200.0),
+    ("dropdown", 150.0, 250.0),
+    ("select", 150.0, 250.0),
+    ("menu", 150.0, 250.0),
+    ("modal", 200.0, 500.0),
+    ("dialog", 200.0, 500.0),
+    ("drawer", 200.0, 500.0),
+    ("sheet", 200.0, 500.0),
+    ("toast", 250.0, 400.0),
+    ("accordion", 150.0, 300.0),
+];
+
+fn check_duration_ceiling(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) || !is_motion_line(&lower(line)) {
+            return;
+        }
+        if exception_nearby(code, n) {
+            return;
+        }
+        for (ms, raw) in css_times(line) {
+            if ms <= 0.0 {
+                continue;
+            }
+            if ms > 500.0 {
+                hits.push(hit_msg(n, line, format!("{raw} is beyond every documented budget (the exception tier tops out at 500ms)")));
+                break;
+            }
+            if ms > 300.0 {
+                hits.push(hit_msg(n, line, format!("{raw} exceeds the 300ms UI ceiling — modals, drawers, sheets and toasts are the documented exceptions")));
+                break;
+            }
+        }
+    });
+    hits
+}
+
+fn check_element_budget(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if !is_motion_line(&l) {
+            return;
+        }
+        for (el, min, max) in ELEMENT_BUDGETS {
+            if !l.contains(el) {
+                continue;
+            }
+            for (ms, raw) in css_times(line) {
+                if ms > 0.0 && (ms < *min || ms > *max) {
+                    hits.push(hit_msg(n, line, format!("{raw} is outside the {el} budget ({min:.0}–{max:.0}ms) — per-element budgets live in review-animations/STANDARDS.md")));
+                    break;
+                }
+            }
+        }
+    });
+    hits
+}
+
+// ------------------------------------------------------- physicality ------
+
+fn check_scale_zero(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        for name in ["scale", "scalex", "scaley", "scalez"] {
+            for args in fn_args(&l, name) {
+                if floats(args).map(|v| v.first().map(|f| *f == 0.0).unwrap_or(false)) == Some(true) {
+                    hits.push(hit_msg(n, line, "scale(0) — nothing in the real world appears from nothing".into()));
+                    return;
+                }
+            }
+        }
+        // JS-style `scale: 0` — parse the number so `scale: 0.97` doesn't
+        // substring-match `scale: 0`.
+        if let Some(pos) = l.find("scale:") {
+            let tail = l[pos + "scale:".len()..].trim_start();
+            let num: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if num == "0" || num == "0.0" {
+                hits.push(hit_msg(n, line, "scale: 0 — start from scale(0.9–0.97) + opacity 0".into()));
+                return;
+            }
+            if tail.starts_with('{') && (tail.contains("x: 0") || tail.contains("x:0")) {
+                hits.push(hit_msg(n, line, "scale axis at 0 — start from scale(0.9–0.97) + opacity 0".into()));
+            }
+        }
+    });
+    hits
+}
+
+fn check_pure_fade_entrance(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let entrance = l.contains("initial") || l.contains("from {") || l.contains("from {") || l.trim_start().starts_with("from");
+        if !entrance || !l.contains("opacity") {
+            return;
+        }
+        if !file_has(&l, &["transform", "scale", "translate", " y:", " x:", "rotate"]) {
+            hits.push(hit_msg(n, line, "pure-fade entrance with no initial transform — entrances need a visible shape start (e.g. scale(0.95) + opacity 0; decoration role may fade-only)".into()));
+        }
+    });
+    hits
+}
+
+fn check_transform_origin(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    let anchored = file_has(&l, &["popover", "dropdown", "tooltip", "menu", "select", "combobox"]);
+    let modal_only = file_has(&l, &["modal", "dialog"]) && !anchored;
+    if modal_only {
+        return hits; // modals are exempt — "do not report it"
+    }
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if ll.contains("transform-origin: center") || ll.contains("origin-center") {
+            if near(code, n, 2, &["popover", "dropdown", "tooltip", "menu", "select", "combobox"])
+                && !near(code, n, 2, &["modal", "dialog"])
+            {
+                hits.push(hit_sev(n, line, "transform-origin: center on an anchored surface — popovers scale from their trigger (modals are exempt)".into(), Severity::Error));
+            }
+        }
+    });
+    let has_origin = file_has(&l, &["transform-origin", "origin-", "--transform-origin", "transformorigin"]);
+    if anchored && !has_origin && (l.contains("scale") || l.contains("transition")) {
+        let first = code
+            .lines()
+            .position(|line| {
+                let ll = lower(line);
+                file_has(&ll, &["popover", "dropdown", "tooltip", "menu"])
+            })
+            .unwrap_or(0)
+            + 1;
+        hits.push(hit_msg(first, "anchored surface", "anchored popovers/menus/tooltips have no transform-origin — scale from the trigger (var(--transform-origin) in Base UI); modals are exempt".into()));
+    }
+    hits
+}
+
+fn check_press_feedback(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let pressable = file_has(&l, &["onclick", "onpress", "<button", "role=\"button\"", "pressable"]);
+    let has_feedback = file_has(&l, &[":active", "whiletap", "onpressin", "pressed", "data-pressed", "scale(0.97)"]);
+    if pressable && !has_feedback {
+        let first = code
+            .lines()
+            .position(|line| {
+                let ll = lower(line);
+                file_has(&ll, &["onclick", "onpress", "<button"])
+            })
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "pressable", "pressables with no press feedback — give transform: scale(0.97) on :active with transition: transform 160ms var(--ease-out), and respond on pointerdown, not click".into())];
+    }
+    Vec::new()
+}
+
+// ------------------------------------------- interruptibility & gestures ----
+
+fn check_keyframes_rapid_ui(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    let rapid = file_has(&l, &["toast", "snackbar", "sonner", "toggle", "accordion", "expand", "collapse", "disclosure", "switch"]);
+    if !rapid {
+        return hits;
+    }
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if ll.contains("@keyframes") || (ll.contains("animation:") && !is_comment(line)) {
+            hits.push(hit_msg(n, line, "keyframes on rapidly-added/interrupted UI — keyframes restart from zero on interruption; use a transition or spring that retargets".into()));
+        }
+    });
+    hits
+}
+
+fn check_keyframe_on_gesture(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    let gesture = file_has(&l, &["drag", "swipe", "gesture", "pan(", "onpointermove", "ontouchmove"]);
+    if !gesture {
+        return hits;
+    }
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if ll.contains("@keyframes") || ll.contains("animation:") {
+            hits.push(hit_msg(n, line, "keyframe animation on something a gesture can touch — CSS transitions and springs only".into()));
+        }
+    });
+    hits
+}
+
+fn check_dismiss_velocity(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    if !file_has(&l, &["dismiss", "close()", "onclose", "swipe"]) {
+        return hits;
+    }
+    let has_velocity_check = file_has(&l, &["velocity", "elapsed"]);
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let ll = lower(line);
+        let decides = file_has(&ll, &["dismiss", "close", "onclose"]);
+        let distance_only = file_has(&ll, &["offset.", "distance", "clienty", "translationy"]) && ll.contains('>');
+        if decides && distance_only && !has_velocity_check {
+            hits.push(hit_msg(n, line, "distance-only dismissal — flicks feel ignored. Dismiss on distance (~40–50% of travel) OR velocity (|distance|/elapsedMs > ~0.11)".into()));
+        }
+    });
+    hits
+}
+
+fn check_pointer_capture(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let drag_handlers = file_has(&l, &["onpointerdown", "onpointermove", "ontouchstart", "ontouchmove", "onmousedown"]);
+    let captures = file_has(&l, &["setpointercapture", "releasepointercapture"]);
+    if drag_handlers && !captures {
+        let first = code
+            .lines()
+            .position(|line| {
+                let ll = lower(line);
+                file_has(&ll, &["onpointerdown", "ontouchstart", "onmousedown"])
+            })
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "drag handler", "drag handlers without setPointerCapture — capture once dragging starts so it continues outside bounds".into())];
+    }
+    Vec::new()
+}
+
+fn check_transition_while_finger_down(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let dragging = file_has(&l, &["swiping", "isdragging", "ondrag", "dragging"]);
+    let guards = file_has(&l, &["transition: none", "transition:none", "data-swiping", "isdragging", "dragging"]);
+    if dragging && l.contains("transition") && !file_has(&l, &["transition: none", "transition:none"]) {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("transition"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "transition during drag", "transition active while the finger is down — the element trails the finger. Kill it during the drag ([data-swiping] { transition: none })".into())];
+    }
+    let _ = guards;
+    Vec::new()
+}
+
+fn check_exit_matches_entry(code: &str) -> Vec<Hit> {
+    let mut ins: Vec<String> = Vec::new();
+    let mut outs: Vec<String> = Vec::new();
+    let mut first_line = 0;
+    each_line(code, |n, line| {
+        for (needle, into) in [("fadein", &mut ins), ("fadeout", &mut outs)] {
+            let l = lower(line);
+            let mut rest = l.as_str();
+            while let Some(pos) = rest.find(needle) {
+                let tail = &rest[pos + needle.len()..];
+                let word: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if !word.is_empty() {
+                    into.push(word);
+                    if first_line == 0 {
+                        first_line = n;
+                    }
+                }
+                rest = tail;
+            }
+        }
+    });
+    if ins.is_empty() || outs.is_empty() {
+        return Vec::new();
+    }
+    let mismatch = ins.iter().all(|i| !outs.contains(i)) && outs.iter().all(|o| !ins.contains(o));
+    if mismatch {
+        return vec![hit_msg(first_line, "FadeIn*/FadeOut* mismatch", format!("enter {:?} but exit {:?} — an exit matches its entry (symmetric paths make swipe-to-dismiss discoverable)", ins, outs))];
+    }
+    Vec::new()
+}
+
+fn check_input_lockout(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let lock = l.contains("pointer-events: none") || l.contains("pointerevents: none");
+        if lock && (near(code, n, 2, &["transition", "animat", "duration"]) || file_has(&l, &["transition", "animat"])) {
+            hits.push(hit_msg(n, line, "input locked out during a transition — never lock out input; animate from the presentation (live) value".into()));
+        }
+    });
+    hits
+}
+
+// --------------------------------------------------------- performance ----
+
+fn check_transition_all(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let bad = (l.contains("transition:") || l.contains("transition=") || l.contains("transition-property"))
+            && (l.contains(": all")
+                || l.contains(" all ")
+                || l.contains("\"all\"")
+                || l.contains("'all'")
+                || l.trim_end().ends_with("all"));
+        if bad {
+            hits.push(hit_msg(n, line, "`transition: all` is always a finding — it animates whatever changes next (including layout)".into()));
+        }
+    });
+    hits
+}
+
+/// transform/opacity only. Sanctioned: `clip-path` ("the sanctioned fourth"),
+/// measured `height` for accordions, RN `width` on absolutely-positioned
+/// childless elements (tab pill / progress fill), the picker highlight.
+const LAYOUT_PROPS: &[&str] = &[
+    "width", "height", "top", "left", "right", "bottom", "margin", "padding",
+    "font-size", "line-height", "letter-spacing", "flex-basis", "border-width", "gap", "flex",
+];
+
+fn check_layout_props(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let file = lower(code);
+    let accordion_ctx = file_has(&file, &["accordion", "collapsible", "disclosure"]);
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if l.contains("clip-path") && !file_has(&l, &["width:", "height:"]) {
+            return; // the sanctioned fourth
+        }
+        if l.contains("picker") {
+            return; // documented deliberate exception (PICKER.md)
+        }
+        let cssish = l.contains("transition") || l.contains("animation") || l.contains("@keyframes");
+        let jsish = file_has(&l, &["animate", "initial", "exit", "variants", "withtiming", "withspring", "interpolate"]);
+        if !cssish && !jsish {
+            return;
+        }
+        for p in LAYOUT_PROPS {
+            let prop_pat = format!("{p}:");
+            let quoted = format!("\"{p}\"");
+            let braced = format!("{{{p}");
+            let bare = l
+                .split(|c: char| {
+                    c == ' ' || c == ',' || c == '(' || c == ')' || c == '{' || c == '}' || c == ':' || c == '"'
+                })
+                .any(|w| w == *p);
+            let present = l.contains(&prop_pat) || l.contains(&quoted) || l.contains(&braced) || (cssish && bare);
+            if !present {
+                continue;
+            }
+            if *p == "height" && accordion_ctx {
+                hits.push(hit_msg(n, line, "height animation — tolerated only for accordions (no transform equivalent)".into()));
+            } else if *p == "height" {
+                hits.push(hit_msg(n, line, "height animation triggers layout + paint + composite — tolerated only for accordions".into()));
+            } else if *p == "width" && file_has(&l, &["absolute"]) {
+                hits.push(hit_msg(n, line, "width animation — sanctioned only on absolutely-positioned childless elements (tab pill, progress fill) and the picker highlight".into()));
+            } else {
+                hits.push(hit_msg(n, line, format!("animating `{p}` triggers layout + paint + composite — use transform/opacity (clip-path is the sanctioned fourth)")));
+            }
+            break;
+        }
+    });
+    hits
+}
+
+fn check_paint_heavy(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if !(l.contains("transition") || l.contains("animation") || l.contains("animate")) {
+            return;
+        }
+        for p in ["box-shadow", "border-radius"] {
+            if l.contains(p) {
+                hits.push(hit_msg(n, line, format!("animating `{p}` repaints every frame — animate filter: drop-shadow(…) instead (color/background-color are paint-tier too)")));
+                break;
+            }
+        }
+    });
+    hits
+}
+
+fn check_blur_ceiling(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        for args in fn_args(&lower(line), "blur") {
+            if let Some(vals) = floats(args) {
+                if let Some(&px) = vals.first() {
+                    if px >= 20.0 {
+                        hits.push(hit_msg(n, line, format!("blur({px}px) over the 20px ceiling — heavy blur is expensive (especially Safari); 2–5px is enough to soften a crossfade")));
+                    }
+                }
+            }
+        }
+    });
+    hits
+}
+
+fn check_css_var_transform(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    let sets_var = l.contains("setproperty('--") || l.contains("setproperty(\"--");
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let ll = lower(line);
+        if ll.contains("setproperty('--") || ll.contains("setproperty(\"--") {
+            if file_has(&ll, &["px", "'"]) {
+                hits.push(hit_msg(n, line, "driving a child's transform from a CSS variable on the parent — it recalculates styles for every descendant; set transform on the element directly".into()));
+            }
+        } else if sets_var && file_has(&ll, &["translate", "transform"]) && ll.contains("var(--") {
+            hits.push(hit_msg(n, line, "transform driven by an inherited CSS variable — one style recalc per descendant per frame".into()));
+        }
+    });
+    hits
+}
+
+fn check_main_thread_motion(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        for p in ["layoutid", "layout=", "layout ", "onupdate", "transformtemplate", "inertia"] {
+            if l.contains(p) && (l.contains("motion") || l.contains("layout") || l.contains("onupdate") || l.contains("transform")) {
+                let label = p.trim();
+                hits.push(hit_msg(n, line, format!("`{label}` runs on the main thread in every version of Motion — keep it off busy pages (navigation/loading)")));
+                break;
+            }
+        }
+    });
+    hits
+}
+
+const NON_SETTERS: &[&str] = &[
+    "setpointercapture", "releasepointercapture", "setselectionrange", "setinterval", "settimeout",
+    "setimmediate", "setattribute", "setproperty", "setstate", "settings",
+];
+
+fn check_setstate_per_frame(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let busy = file_has(&l, &[
+        "requestanimationframe", "pointermove", "onscroll", "ondrag", "useanimatedscrollhandler", "scrollhandler",
+    ]);
+    if !busy {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        for word in line.split(|c: char| !(c.is_ascii_alphanumeric())) {
+            if word.len() > 4 && word.starts_with("set") && word[3..4].chars().all(|c| c.is_ascii_uppercase()) {
+                let lw = word.to_ascii_lowercase();
+                if NON_SETTERS.contains(&lw.as_str()) {
+                    continue;
+                }
+                hits.push(hit_msg(n, line, format!("{word}( in a per-frame handler — one render per frame blows the 16.7ms budget; write refs/motion values/shared values instead")));
+                break;
+            }
+        }
+    });
+    hits
+}
+
+fn check_will_change(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if l.contains("will-change") {
+            if l.trim_start().starts_with('*') {
+                hits.push(hit_msg(n, line, "will-change on * — never promote the whole tree".into()));
+                return;
+            }
+            let props = l.split(':').nth(1).unwrap_or("");
+            if props.split(',').count() > 2 {
+                hits.push(hit_msg(n, line, "will-change with many properties — promote sparingly, right before the animation, drop it after (every layer costs GPU memory)".into()));
+            }
+        }
+    });
+    hits
+}
+
+// ------------------------------------------------------ accessibility ----
+
+fn check_reduced_motion(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let has_motion = file_has(&l, &["transition", "@keyframes", "animation:", "animate", "motion.", "withtiming", "withspring", "fadein"]);
+    let handles = file_has(&l, &[
+        "prefers-reduced-motion", "reducedmotion", "reduced_motion", "usereducemotion", "reducemotion:",
+    ]);
+    if has_motion && !handles {
+        return vec![hit_msg(1, code.lines().next().unwrap_or(""), "file animates but never checks prefers-reduced-motion — reduced motion ships with the animation, not as a follow-up (fewer and gentler, not zero)".into())];
+    }
+    Vec::new()
+}
+
+fn check_reduced_motion_zero(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let lines: Vec<&str> = code.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if lower(line).contains("prefers-reduced-motion") {
+            let window = lines[i..(i + 15).min(lines.len())].join("\n").to_ascii_lowercase();
+            if window.contains("animation: none") && window.contains("transition: none") {
+                hits.push(hit_msg(i + 1, line, "reduced-motion block removes all feedback — reduced means fewer and gentler, not zero (keep opacity/color at fade 0.2s ease)".into()));
+            }
+        }
+    }
+    hits
+}
+
+fn check_hover_gate(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    if file_has(&l, &["(hover: hover)", "hover: hover", "(hover:hover"]) {
+        return hits;
+    }
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let ll = lower(line);
+        if !ll.contains(":hover") {
+            return;
+        }
+        if file_has(&ll, &["transform", "scale", "translate"]) {
+            hits.push(hit_sev(n, line, "ungated :hover motion — sticks on touch devices; gate with @media (hover: hover) and (pointer: fine)".into(), Severity::Error));
+        } else if ll.contains("transition") {
+            hits.push(hit_msg(n, line, "ungated :hover transition — sticks on touch devices; gate with @media (hover: hover) and (pointer: fine) (:active needs no gating)".into()));
+        }
+    });
+    hits
+}
+
+fn check_reduced_transparency(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let frosty = file_has(&l, &["backdrop-filter", "rgba(255, 255, 255, 0.", "saturate("]);
+    let handles = file_has(&l, &["prefers-reduced-transparency", "prefers-contrast"]);
+    if frosty && !handles {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("backdrop-filter"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "translucent surface", "frost with no prefers-reduced-transparency / prefers-contrast fallback — offer a frost-free solid surface".into())];
+    }
+    Vec::new()
+}
+
+// ---------------------------------------------------- frequency & purpose ----
+
+fn check_keyboard_animation(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let hotkey = file_has(&l, &[
+        "hotkey", "shortcut", "onkeydown", "cmd+k", "meta+k", "ctrl+k", "⌘", "command palette", "commandpalette", "cmdk",
+    ]);
+    if !hotkey {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if (ll.contains("transition") || ll.contains("animate") || ll.contains("duration") || ll.contains("animation"))
+            && !is_comment(line)
+        {
+            hits.push(hit_msg(n, line, "keyboard-initiated actions are a disqualifier, not a judgment call — no animation (100×/day tier; Raycast has none and that is correct)".into()));
+        }
+    });
+    hits
+}
+
+fn check_stagger_high_frequency(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let high_freq = file_has(&l, &["command palette", "commandpalette", "palette", "dropdown", "menu", "tabs", "hotkey"]);
+    if !high_freq {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        let staggered = file_has(&ll, &["stagger", "animation-delay", "delay: index", "delay: i"])
+            || (ll.contains("delay") && file_has(&ll, &["* index", "* i", "index *", "i *"]));
+        if staggered && !is_comment(line) {
+            hits.push(hit_msg(n, line, "stagger on high-frequency or keyboard-triggered UI — items appear together or not at all".into()));
+        }
+    });
+    hits
+}
+
+fn check_fade_everything(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let mut hits = Vec::new();
+    let fades = ["whileinview", "usescroll", "intersectionobserver", "fade-in", "fadein", "animate-in", "useinview"]
+        .iter()
+        .map(|p| l.matches(p).count())
+        .sum::<usize>();
+    if fades >= 3 {
+        let first = code
+            .lines()
+            .position(|line| {
+                let ll = lower(line);
+                file_has(&ll, &["whileinview", "fade", "inview", "intersectionobserver"])
+            })
+            .unwrap_or(0)
+            + 1;
+        hits.push(hit_msg(first, "repeated scroll fade-ins", "fade-in on every section — sometimes the best animation is no animation; the delight budget belongs to rare/first-time moments".into()));
+    }
+    if (l.contains("whileinview") || l.contains("useinview") || l.contains("intersectionobserver"))
+        && !l.contains("once: true")
+        && !l.contains("once:true")
+        && !l.contains("unobserve")
+    {
+        hits.push(hit_msg(1, "scroll reveal without once", "scroll reveal that re-fires holds content back from fast scrollers — trigger it once ({ once: true, margin: \"-100px\" })".into()));
+    }
+    hits
+}
+
+fn check_hover_scale_cards(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if file_has(&l, &["hover:scale", "hover:lift", "hover:-translate-y", "hover:shadow-lg"]) && file_has(&l, &["card"]) {
+        let first = code
+            .lines()
+            .position(|line| file_has(&lower(line), &["hover:scale", "hover:lift", "hover:-translate"]))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "hover scale on card", "hover scale/lift on cards that aren't the primary action — reduce to color/opacity ≤150ms".into())];
+    }
+    Vec::new()
+}
+
+fn check_infinite_loops(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    let loader_ctx = file_has(&l, &["loader", "spinner", "progress", "loading", "skeleton"]);
+    if loader_ctx {
+        return hits;
+    }
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if (ll.contains("infinite") || ll.contains("repeat: infinity") || ll.contains("repeat: -1"))
+            && !is_comment(line)
+        {
+            hits.push(hit_msg(n, line, "infinite animation on persistent UI (pulsing badges, glowing borders) — run once or keep the static end state".into()));
+        }
+    });
+    hits
+}
+
+// -------------------------------------------------------- choreography ----
+
+fn check_uniform_stagger(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let css_uniform = l.contains("animation-delay") && file_has(&l, &["calc(", "* var(", "* i", "i *", "* index", "index *"]);
+        let js_uniform = (l.contains("delay:") || l.contains("delay ="))
+            && file_has(&l, &["index *", "* index", "i *", "* i", "idx *"]);
+        if css_uniform {
+            hits.push(hit_sev(n, line, "identical animation-delay step across siblings — uniform steps read like linear; vary by importance (shrinking gaps: 120ms then 80ms)".into(), Severity::Error));
+        } else if js_uniform && !l.contains("stagger(") {
+            hits.push(hit_sev(n, line, "uniform per-index delay — vary by importance (shrinking gaps read as a wave, not a metronome); stagger(0.06, { ease: \"easeOut\" }) is the sanctioned helper".into(), Severity::Warning));
+        }
+    });
+    hits
+}
+
+fn check_stagger_budget(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if !file_has(&l, &["delay", "stagger"]) {
+            return;
+        }
+        // `stagger(0.1)` / `index * 0.1` / `delay: index * 120`
+        for args in fn_args(&l, "stagger") {
+            if let Some(vals) = floats(args) {
+                if let Some(&step) = vals.first() {
+                    let ms = if step < 1.0 { step * 1000.0 } else { step };
+                    if ms > 80.0 {
+                        hits.push(hit_msg(n, line, format!("stagger step {:.0}ms over the 80ms budget — 30–80ms between items in product UI, total under ~300ms (first ~5 only)", ms)));
+                    }
+                }
+            }
+        }
+        if let Some(pos) = l.find('*') {
+            let tail = &l[pos + 1..];
+            let num: String = tail.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if let Ok(step) = num.parse::<f64>() {
+                let ms = if step < 1.0 { step * 1000.0 } else { step };
+                if ms > 80.0 && file_has(&l, &["delay"]) {
+                    hits.push(hit_msg(n, line, format!("per-item delay step {:.0}ms over the 80ms budget — 30–80ms between items, total under ~300ms (first ~5 only)", ms)));
+                }
+            }
+        }
+    });
+    hits
+}
+
+fn check_choreography_blocks(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let staggered = file_has(&l, &["stagger", "animation-delay", "delay: index", "delay: i "]);
+    if !staggered {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if lower(line).contains("pointer-events: none") && !is_comment(line) {
+            hits.push(hit_msg(n, line, "delayed items intercepting input — everything on screen must be clickable as soon as it's visible; choreography never blocks".into()));
+        }
+    });
+    hits
+}
+
+fn check_fill_mode(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if l.contains("animation-delay")
+        && !file_has(&l, &["fill-mode", "fillmode", "forwards", "backwards", " both", "steps("])
+    {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("animation-delay"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "animation-delay without fill-mode", "delayed keyframes without animation-fill-mode: both flash their final state during the delay".into())];
+    }
+    Vec::new()
+}
+
+fn check_poplayout_exit(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if l.contains("animatepresence") && l.contains("exit") && !file_has(&l, &["mode=", "poplayout"]) {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("animatepresence"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "AnimatePresence without mode", "exiting element keeps taking space while it animates out — use mode=\"popLayout\" (or mode=\"wait\" for two rich states in a size-changing container); don't reverse-stagger exits".into())];
+    }
+    Vec::new()
+}
+
+// ----------------------------------------------------------- mobile web ----
+
+fn check_zoom_disable(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if l.contains("user-scalable=no") || l.contains("user-scalable=0") || l.contains("maximum-scale=1") {
+            hits.push(hit_msg(n, line, "viewport zoom locked — accessibility failure; fix the input font size (the actual cause) instead".into()));
+        }
+    });
+    hits
+}
+
+fn check_input_zoom(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if !file_has(&l, &["input", "textarea", "select"]) {
+            return;
+        }
+        for px in ["10px", "11px", "12px", "13px", "14px", "15px"] {
+            if l.contains(px) {
+                hits.push(hit_msg(n, line, format!("{px} on an input zooms the page on iOS focus and never zooms back out — 16px minimum (or scope up via @media (pointer: coarse))")));
+                return;
+            }
+        }
+        if l.contains("text-xs") || l.contains("text-sm") {
+            hits.push(hit_msg(n, line, "sub-16px text on an input zooms the page on iOS focus — use text-base (16px) or scope up via @media (pointer: coarse)".into()));
+        }
+    });
+    hits
+}
+
+fn check_100vh(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let bad = l.contains("100vh") || l.contains("h-screen") || l.contains("min-h-screen");
+        // the sanctioned fallback line: 100vh alongside dvh/svh
+        if bad && !file_has(&l, &["dvh", "svh"]) {
+            hits.push(hit_msg(n, line, "100vh breaks on mobile browsers with dynamic chrome — app shell: 100dvh; hero: 100svh (lvh is the old vh)".into()));
+        }
+    });
+    hits
+}
+
+fn check_dvh_on_hero(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if file_has(&l, &["dvh"]) && file_has(&l, &["hero", "banner", "landing", "marketing", "min-height"]) {
+            hits.push(hit_msg(n, line, "dvh on a hero/marketing surface — dvh resizes mid-scroll and shifts layout; svh is stable (dvh is for full-screen overlays tracking the toolbar)".into()));
+        }
+    });
+    hits
+}
+
+fn check_tap_highlight(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let pressable = file_has(&l, &[":active", "tappable", "<button", "role=\"button\""]);
+    if pressable && !l.contains("tap-highlight-color") {
+        let first = code
+            .lines()
+            .position(|line| file_has(&lower(line), &[":active", "<button", "tappable"]))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "tap flash", "no -webkit-tap-highlight-color: transparent — the gray tap flash is the loudest 'this is a website' signal".into())];
+    }
+    Vec::new()
+}
+
+fn check_touch_action(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    let pressable = file_has(&l, &[":active", "<button", "role=\"button\"", "tappable"]);
+    if pressable && !l.contains("touch-action") {
+        let first = code
+            .lines()
+            .position(|line| file_has(&lower(line), &[":active", "<button"]))
+            .unwrap_or(0)
+            + 1;
+        hits.push(hit_msg(first, "buttons without touch-action", "no touch-action: manipulation on buttons/links — leaves the 300ms tap delay on".into()));
+    }
+    if l.contains("touch-action: none") && file_has(&l, &["carousel", "scroll", "swipe"]) {
+        each_line(code, |n, line| {
+            if lower(line).contains("touch-action: none") {
+                hits.push(hit_msg(n, line, "touch-action: none on something scrollable — name what the browser keeps: pan-y (horizontal carousel), pan-x (vertical sheet handle)".into()));
+            }
+        });
+    }
+    hits
+}
+
+fn check_touchmove_prevent(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    if l.contains("touchmove") {
+        each_line(code, |n, line| {
+            let ll = lower(line);
+            if ll.contains("touchmove") || (near(code, n, 3, &["touchmove"]) && ll.contains("preventdefault()")) {
+                if ll.contains("preventdefault") || near(code, n, 3, &["preventdefault"]) {
+                    hits.push(hit_msg(n, line, "touchmove + preventDefault() to stop overscroll — blocks scrolling and forces non-passive listeners; use overscroll-behavior".into()));
+                }
+            }
+        });
+    }
+    hits
+}
+
+fn check_user_select_body(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let lines: Vec<&str> = code.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let l = lower(line);
+        if l.contains("user-select") && l.contains("none") {
+            let lookback = lines[i.saturating_sub(3)..i].join(" ").to_ascii_lowercase();
+            if file_has(&lookback, &["body {", "html {", "html,body", "body,", "html,"])
+                && !file_has(&lookback, &["button", "control", "btn", "role="])
+            {
+                hits.push(hit_msg(i + 1, line, "user-select: none on body/html — users copy addresses, error messages, order numbers (fine on buttons/controls)".into()));
+            }
+        }
+    }
+    hits
+}
+
+fn check_viewport_fit(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if l.contains("env(safe-area-inset") && !l.contains("viewport-fit=cover") {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("env(safe-area-inset"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "env(safe-area-inset-…)", "safe-area insets without viewport-fit=cover in the viewport meta are all 0px — add it, with env(…, 0px) fallbacks in calc()".into())];
+    }
+    Vec::new()
+}
+
+// ---------------------------------------------------------- layout shift ----
+
+fn check_img_dimensions(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if l.contains("<img") && !is_comment(line) {
+            let sized = l.contains("width=") || l.contains("aspect-ratio") || l.contains("aspectratio") || l.contains("size=");
+            let next_is_sized = code
+                .lines()
+                .nth(n)
+                .map(|l2| {
+                    let ll = lower(l2);
+                    file_has(&ll, &["width=", "width:", "fill", "aspect"])
+                })
+                .unwrap_or(false);
+            if !sized && !next_is_sized {
+                hits.push(hit_msg(n, line, "img without intrinsic dimensions/aspect-ratio — the browser can't derive the aspect ratio before a byte arrives (width/height attrs + height: auto; max-width: 100%)".into()));
+            }
+        }
+    });
+    hits
+}
+
+fn check_fade_mask_shift(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    let fades = file_has(&l, &["fade", "animate-in", "whileinview"]);
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if file_has(&ll, &["min-height: 100vh", "min-h-screen", "min-height:100vh"]) && fades {
+            hits.push(hit_msg(n, line, "hiding a jump behind a min-height wrapper + fade — never hide, fade or delay content to mask a shift (a fade on content that moves is a slower jump)".into()));
+        }
+    });
+    hits
+}
+
+fn check_font_metrics(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if l.contains("font-display:") && !file_has(&l, &["size-adjust", "ascent-override", "descent-override"]) {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("font-display"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "@font-face without metric overrides", "web font swap shifts layout without a metric-matched fallback — size-adjust/ascent-override/descent-override (generated values, don't guess) + preload the weights used above the fold".into())];
+    }
+    Vec::new()
+}
+
+fn check_tabular_nums(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let live_numbers = file_has(&l, &["intl.numberformat", "tolocalestring", "relativetimeformat", "setinterval", "count"]);
+    if live_numbers && !l.contains("tabular-nums") && !l.contains("tabularnums") {
+        let first = code
+            .lines()
+            .position(|line| {
+                let ll = lower(line);
+                file_has(&ll, &["intl.numberformat", "tolocalestring", "count"])
+            })
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "live numbers without tabular-nums", "updating numbers without font-variant-numeric: tabular-nums jitter as digits change width".into())];
+    }
+    Vec::new()
+}
+
+fn check_scrollbar_gutter(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let scroll_lock = file_has(&l, &["overflow: hidden", "overflow-hidden", "scrolllock", "scroll-lock"]);
+    if scroll_lock && !l.contains("scrollbar-gutter") && l.contains("body") {
+        let first = code
+            .lines()
+            .position(|line| file_has(&lower(line), &["overflow: hidden", "overflow-hidden"]))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "scroll lock without scrollbar-gutter", "locking scroll removes the scrollbar and shifts the page ~15px — scrollbar-gutter: stable on html (or padding-right compensation)".into())];
+    }
+    Vec::new()
+}
+
+fn check_hydration_null(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if l.contains("return null") && file_has(&l, &["mounted", "hydrated", "isloaded", "isready", "!data"])
+            || (l.contains("return null") && near(code, n, 2, &["mounted", "hydrated", "isloaded"]))
+        {
+            hits.push(hit_msg(n, line, "render-gating on mount — hydration swaps content and shifts layout; render a server-safe placeholder at the final size".into()));
+        }
+    });
+    hits
+}
+
+// ------------------------------------------------------ worst-case data ----
+
+fn check_word_break(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if l.contains("word-break: break-all") || l.contains("word-break:break-all") {
+            hits.push(hit_msg(n, line, "word-break: break-all shatters headings mid-word — overflow-wrap: anywhere (breaks only when it has to)".into()));
+        }
+    });
+    hits
+}
+
+fn check_grapheme_initials(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if file_has(&l, &[".charat(0)", "[0][0]", ".split(' ')[0][0]", ".split(\" \")[0][0]"]) {
+            hits.push(hit_msg(n, line, "initials via charAt/indexing — breaks grapheme clusters and suffixes (Jr, II); use Intl.Segmenter, skip suffixes, fall back to an icon".into()));
+        }
+    });
+    hits
+}
+
+fn check_img_error_fallback(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if file_has(&l, &["avatar", "profile image"]) && l.contains("<img") && !file_has(&l, &["onerror", "onerror="]) {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("<img"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "avatar img", "avatar image with no onError fallback — fall back to initials (and object-fit: cover)".into())];
+    }
+    Vec::new()
+}
+
+fn check_ellipsis_title(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let truncates = file_has(&l, &["text-overflow: ellipsis", "truncate", "line-clamp"]);
+    if truncates && !file_has(&l, &["title=", "arialabel", "aria-label", "tooltip"]) {
+        let first = code
+            .lines()
+            .position(|line| file_has(&lower(line), &["text-overflow: ellipsis", "truncate"]))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "truncated text", "truncation with no way to read the rest — add title/tooltip or show the full value somewhere".into())];
+    }
+    Vec::new()
+}
+
+// ------------------------------------------------------- react native ----
+
+fn check_rn_panresponder(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if !is_comment(line) && line.contains("PanResponder") {
+            hits.push(hit_msg(n, line, "PanResponder — use Gesture.Pan() from react-native-gesture-handler (declarative, catchable mid-animation)".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_core_animated(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        for p in ["Animated.Value", "Animated.timing", "Animated.spring", "Animated.event"] {
+            if line.contains(p) {
+                hits.push(hit_msg(n, line, format!("{p} for touch-driven motion — useNativeDriver refuses anything but transform/opacity; Reanimated worklets run on the UI thread")));
+                break;
+            }
+        }
+    });
+    hits
+}
+
+fn check_rn_runonjs(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if !is_comment(line) && line.contains("runOnJS(") {
+            hits.push(hit_msg(n, line, "runOnJS( — deprecated in Reanimated 4; use scheduleOnRN from react-native-worklets, at a threshold/onEnd (never per frame)".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_shared_value_jsx(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if l.contains('<') && (l.contains(".get()") || l.contains(".set(")) {
+            hits.push(hit_msg(n, line, "shared value .get()/.set() in JSX/render — read is a stale snapshot, write replays mid-reconciliation; touch shared values only in worklets, handlers and effects".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_entering_virtualized(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !file_has(&l, &["flatlist", "flashlist", "virtualizedlist"]) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if !is_comment(line) && lower(line).contains("entering={") {
+            hits.push(hit_msg(n, line, "entering animation on rows in a virtualized list — recycled rows re-fire it on scroll; animate the container or use itemLayoutAnimation".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_extrapolation(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    if !l.contains("interpolate(") {
+        return hits;
+    }
+    let clamps = l.contains("extrapolation.clamp") || l.contains("clamp");
+    if clamps {
+        return hits;
+    }
+    each_line(code, |n, line| {
+        if !is_comment(line) && lower(line).contains("interpolate(") {
+            hits.push(hit_msg(n, line, "interpolate() without Extrapolation.CLAMP on a scroll-driven value — values drive past their range and content slides out".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_builders_in_render(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if l.contains("entering={") && file_has(&l, &[".duration(", ".delay(", ".easing("]) {
+            hits.push(hit_msg(n, line, "inline entering= builder chain in JSX — builders are rebuilt every render; hoist to module scope or useMemo".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_keyboard(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if !is_comment(line) && line.contains("Keyboard.addListener") {
+            hits.push(hit_msg(n, line, "Keyboard.addListener + timing animation — the keyboard rides a private system curve; drive UI from its real position (react-native-keyboard-controller)".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_blur_elevation(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let animated = file_has(&l, &["withtiming", "withspring", "interpolate", "useanimatedstyle"]);
+        if animated && (l.contains("elevation") || (l.contains("blurview") && l.contains("intensity"))) {
+            hits.push(hit_msg(n, line, "animating BlurView intensity / Android elevation — re-renders the blur/shadow every frame; crossfade a static layer's opacity instead".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_transform_order(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if l.contains("transform: [{") || l.contains("transform:[{") {
+            if let (Some(s), Some(t)) = (l.find("scale"), l.find("translate")) {
+                if s < t {
+                    hits.push(hit_msg(n, line, "transform array order: scale before translate multiplies the translation — keep translate first unless that's intended".into()));
+                }
+            }
+        }
+    });
+    hits
+}
+
+fn check_rn_toast_insets(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !file_has(&l, &["toast", "snackbar"]) {
+        return Vec::new();
+    }
+    if file_has(&l, &["insets", "safearea", "safe-area", "useSafeArea"]) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if ll.contains("bottom:") && css_times(line).iter().any(|(v, _)| *v > 0.0) && ll.contains("position") || (ll.contains("bottom:") && ll.contains("16")) {
+            hits.push(hit_msg(n, line, "toast at a hardcoded bottom offset — safe area insets, always (bottom: insets.bottom + 16)".into()));
+        }
+    });
+    hits
+}
+
+fn check_rn_hard_stop(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !file_has(&l, &["drag", "gesture", "pan", "swipe"]) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let ll = lower(line);
+        if (ll.contains("math.min(") || ll.contains("math.max(")) && file_has(&ll, &["offset", "y", "x", "translate"]) {
+            hits.push(hit_msg(n, line, "hard stop at a boundary — rubber-band instead (constant 0.55; Motion dragElastic ≈ 0.2)".into()));
+        }
+    });
+    hits
+}
+
+// ------------------------------------------------------------- swift ----
+
+fn check_swift_withanimation(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) || !line.contains("withAnimation") {
+            return;
+        }
+        if line.contains("Task") || near(code, n, 5, &["task {", "task {", "task{"]) {
+            hits.push(hit_msg(n, line, "withAnimation behind an async hop — time-sensitive UI updates must run on the same frame as the gesture/scroll event; keep the state change synchronous and open a Task only for the long work after".into()));
+        }
+    });
+    hits
+}
+
+fn check_swift_visual_effect(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if file_has(&l, &["visualeffect", "ongeometrychange", ".path(in:"]) && l.contains("self.") {
+            hits.push(hit_msg(n, line, "self captured in a @Sendable SwiftUI closure (visualEffect / Shape.path(in:) / Layout / onGeometryChange) — runs off the main thread; copy the one value into the capture list ([pulse])".into()));
+        }
+    });
+    hits
+}
+
+// ------------------------------------------------------------- registry ----
+
+pub static RULES: &[RuleDef] = &[
+    // ---- easing & timing
+    RuleDef { id: "TM001", slug: "no-ease-in", severity: Severity::Error, title: "Never ease-in on UI", message: "ease-in starts slow, delaying the exact moment the user is watching", fix: "ease-out (enter/exit) or ease-in-out (on-screen movement) from `get_tokens`", source: "animate/SKILL.md §Easing and duration (STANDARDS.md:27)", check: check_ease_in },
+    RuleDef { id: "TM002", slug: "no-weak-builtin-ease", severity: Severity::Warning, title: "Built-in easings are too weak", message: "bare ease/ease-out on a deliberate animation", fix: "the token curves: var(--ease-out) etc. (400ms `ease` Sonner toast is the named exception)", source: "animate/SKILL.md (STANDARDS.md:29)", check: check_weak_builtin_ease },
+    RuleDef { id: "TM003", slug: "token-curves-only", severity: Severity::Warning, title: "No approximated values", message: "a hand-rolled cubic-bezier is a forked design system", fix: "`get_tokens` / easing.dev — extend the token set deliberately, never inline", source: "animate/SKILL.md §Hard Rules", check: check_invented_easing },
+    RuleDef { id: "TM004", slug: "ui-duration-cap", severity: Severity::Warning, title: "UI motion under 300ms", message: "UI animations stay under 300ms", fix: "per-element budget via `get_tokens({element})`; modals/drawers/sheets/toasts excepted (≤500ms; Sonner toast 400ms ease)", source: "review-animations/STANDARDS.md:49", check: check_duration_ceiling },
+    RuleDef { id: "TM005", slug: "element-duration-budget", severity: Severity::Warning, title: "Per-element duration budgets", message: "duration outside the element's budget", fix: "press 100–160ms · tooltip 125–200ms · dropdown 150–250ms · modal/drawer 200–500ms", source: "review-animations/STANDARDS.md:41–47", check: check_element_budget },
+    // ---- physicality
+    RuleDef { id: "TM006", slug: "no-scale-zero", severity: Severity::Error, title: "Never scale(0)", message: "nothing in the real world appears from nothing", fix: "enter from scale(0.9–0.97) + opacity 0 (canonical: scale(0.95))", source: "review-animations/STANDARDS.md:53", check: check_scale_zero },
+    RuleDef { id: "TM007", slug: "no-pure-fade-entrance", severity: Severity::Info, title: "Pure-fade entrances", message: "entrance with no initial transform reads as a blink", fix: "visible shape start (scale 0.9–0.97 + opacity 0); decoration role may fade-only", source: "review-animations (Never Ship)", check: check_pure_fade_entrance },
+    RuleDef { id: "TM008", slug: "transform-origin-at-trigger", severity: Severity::Warning, title: "Anchored surfaces scale from the trigger", message: "anchored popovers/menus/tooltips without trigger origin teleport instead of growing", fix: "transform-origin: var(--transform-origin); modals are exempt — do not report them", source: "review-animations/STANDARDS.md:54–58", check: check_transform_origin },
+    RuleDef { id: "TM009", slug: "press-feedback-required", severity: Severity::Warning, title: "Pressables need press feedback", message: "click-only pressables feel dead", fix: ":active { transform: scale(0.97) } + transition: transform 160ms var(--ease-out); respond on pointerdown", source: "review-animations/STANDARDS.md:59", check: check_press_feedback },
+    // ---- interruptibility & gestures
+    RuleDef { id: "TM010", slug: "no-keyframes-on-rapid-ui", severity: Severity::Error, title: "No keyframes on interrupted UI", message: "keyframes restart from zero on interruption", fix: "transition or spring that retargets (a toast is a simple enter/exit)", source: "review-animations/STANDARDS.md:79–87", check: check_keyframes_rapid_ui },
+    RuleDef { id: "TM011", slug: "no-keyframes-on-gesture", severity: Severity::Error, title: "No keyframes on gesture-driven UI", message: "anything a drag/swipe can touch must not run keyframes", fix: "CSS transitions and springs only", source: "gestures/SKILL.md:43", check: check_keyframe_on_gesture },
+    RuleDef { id: "TM012", slug: "dismiss-on-velocity-or-distance", severity: Severity::Error, title: "Dismiss on velocity OR distance", message: "distance-only dismissal makes flicks feel ignored", fix: "velocity |distance|/elapsedMs > ~0.11 or ~40–50% of travel", source: "gestures/SKILL.md:37 (STANDARDS.md:139)", check: check_dismiss_velocity },
+    RuleDef { id: "TM013", slug: "pointer-capture", severity: Severity::Warning, title: "Capture the pointer on drag", message: "drag without setPointerCapture breaks outside bounds", fix: "setPointerCapture on drag start, releasePointerCapture on end", source: "gestures/SKILL.md:50", check: check_pointer_capture },
+    RuleDef { id: "TM014", slug: "no-transition-while-finger-down", severity: Severity::Warning, title: "Kill transitions during drag", message: "transition during drag makes the element trail the finger", fix: "[data-swiping] { transition: none }", source: "gestures/SKILL.md:86", check: check_transition_while_finger_down },
+    RuleDef { id: "TM015", slug: "exit-matches-entry", severity: Severity::Warning, title: "An exit matches its entry", message: "asymmetric enter/exit paths break swipe-to-dismiss discoverability", fix: "FadeInDown ↔ FadeOutDown, same axis and edge", source: "choreograph/SKILL.md:111", check: check_exit_matches_entry },
+    RuleDef { id: "TM016", slug: "no-input-lockout", severity: Severity::Error, title: "Never lock out input during a transition", message: "pointer-events: none during motion blocks the user", fix: "animate from the presentation (live) value", source: "apple-design/SKILL.md:67–68", check: check_input_lockout },
+    // ---- performance
+    RuleDef { id: "TM017", slug: "no-transition-all", severity: Severity::Error, title: "Never transition: all", message: "always a finding — it animates whatever changes next", fix: "name the properties: transition: transform …, opacity …", source: "animation-performance (Hard Rule 4)", check: check_transition_all },
+    RuleDef { id: "TM018", slug: "compositor-only-properties", severity: Severity::Error, title: "Animate transform/opacity only", message: "layout properties run layout + paint + composite every frame", fix: "transform/opacity (clip-path is the sanctioned fourth; height only for accordions; RN width only absolute+childless)", source: "animate/SKILL.md §Pick the properties", check: check_layout_props },
+    RuleDef { id: "TM019", slug: "paint-heavy-property", severity: Severity::Warning, title: "Don't animate paint-heavy properties", message: "box-shadow/border-radius repaint every frame", fix: "animate filter: drop-shadow() instead of box-shadow", source: "animation-performance/SKILL.md:80–93", check: check_paint_heavy },
+    RuleDef { id: "TM020", slug: "blur-ceiling", severity: Severity::Warning, title: "Animated blur under 20px", message: "heavy blur is expensive (especially Safari)", fix: "2–5px is enough to soften a crossfade", source: "animation-performance/SKILL.md:158", check: check_blur_ceiling },
+    RuleDef { id: "TM021", slug: "no-parent-css-var-transform", severity: Severity::Error, title: "No transforms driven by inherited CSS variables", message: "an inherited variable recalcs styles for every descendant per frame", fix: "set transform on the element directly (one-shot --delay vars are fine)", source: "animate/SKILL.md §Pick the properties", check: check_css_var_transform },
+    RuleDef { id: "TM022", slug: "main-thread-motion", severity: Severity::Info, title: "Main-thread Motion features", message: "layout/layoutId/onUpdate/transformTemplate run on the main thread in every version", fix: "keep them off busy pages; shorthands x/y/scale/rotate need motion ≥ 14.2 to be accelerated", source: "animation-performance/SKILL.md:119–123", check: check_main_thread_motion },
+    RuleDef { id: "TM023", slug: "no-setstate-per-frame", severity: Severity::Warning, title: "No setState in per-frame handlers", message: "one render per frame blows the 16.7ms budget alone", fix: "write refs / motion values / shared values", source: "animation-performance/SKILL.md:127–140", check: check_setstate_per_frame },
+    RuleDef { id: "TM024", slug: "will-change-sparingly", severity: Severity::Info, title: "will-change is temporary", message: "permanent will-change keeps layers and GPU memory around for nothing", fix: "will-change: transform, added right before the animation and dropped after", source: "animation-performance/SKILL.md:160–172", check: check_will_change },
+    // ---- accessibility
+    RuleDef { id: "TM025", slug: "reduced-motion-required", severity: Severity::Error, title: "Reduced motion ships with the animation", message: "motion without a prefers-reduced-motion path excludes users", fix: "fewer and gentler under prefers-reduced-motion: keep opacity/color (fade 0.2s ease), drop transform/position", source: "review-animations/STANDARDS.md:160–177", check: check_reduced_motion },
+    RuleDef { id: "TM026", slug: "reduced-motion-not-zero", severity: Severity::Warning, title: "Reduced ≠ zero", message: "blanket animation:none removes all feedback", fix: "keep opacity/color feedback at fade 0.2s ease", source: "improve-animations/AUDIT.md:96", check: check_reduced_motion_zero },
+    RuleDef { id: "TM027", slug: "hover-gate-touch", severity: Severity::Warning, title: "Gate :hover for touch", message: "ungated :hover motion sticks on touch devices", fix: "@media (hover: hover) and (pointer: fine); :active needs no gating", source: "mobile-native (Never Ship) + STANDARDS.md:167–169", check: check_hover_gate },
+    RuleDef { id: "TM028", slug: "reduced-transparency-fallback", severity: Severity::Info, title: "Frost needs a fallback", message: "translucent surfaces ignoring prefers-reduced-transparency / prefers-contrast", fix: "offer a frost-free solid surface", source: "apple-design/SKILL.md:207–221", check: check_reduced_transparency },
+    // ---- frequency & purpose
+    RuleDef { id: "TM029", slug: "no-keyboard-animation", severity: Severity::Error, title: "Keyboard-initiated actions don't animate", message: "a disqualifier, not a judgment call — 100×/day reads as delay", fix: "instant state change (Raycast has no open animation and that is correct)", source: "review-animations/STANDARDS.md:9–14", check: check_keyboard_animation },
+    RuleDef { id: "TM030", slug: "no-stagger-high-frequency", severity: Severity::Error, title: "No stagger on high-frequency UI", message: "staggered dropdown/menu/palette items make the group feel slow", fix: "items appear together or not at all", source: "choreograph/SKILL.md (Hard Rule 2)", check: check_stagger_high_frequency },
+    RuleDef { id: "TM031", slug: "no-fade-in-everything", severity: Severity::Warning, title: "Fade-ins on every section", message: "scroll reveals everywhere hold content back from fast scrollers", fix: "animate only where motion earns its place; reveal once ({ once: true })", source: "remove-animations/SKILL.md:60,87", check: check_fade_everything },
+    RuleDef { id: "TM032", slug: "no-hover-scale-cards", severity: Severity::Info, title: "Hover scale on cards", message: "decoration on non-primary actions rarely survives the gate", fix: "color/opacity ≤150ms (scale belongs to the primary action only)", source: "remove-animations/SKILL.md:88,66–68", check: check_hover_scale_cards },
+    RuleDef { id: "TM033", slug: "no-infinite-loops", severity: Severity::Warning, title: "Infinite loops on persistent UI", message: "pulsing badges and glowing borders never stop demanding attention", fix: "run once or keep the static end state (loaders excepted)", source: "remove-animations/SKILL.md:89,72", check: check_infinite_loops },
+    // ---- choreography
+    RuleDef { id: "TM034", slug: "uniform-stagger", severity: Severity::Error, title: "Uniform stagger is forbidden", message: "identical delay steps read like linear", fix: "vary by importance — shrinking gaps (120ms then 80ms) read as a wave", source: "choreograph/SKILL.md (Hard Rule 3)", check: check_uniform_stagger },
+    RuleDef { id: "TM035", slug: "stagger-budget", severity: Severity::Warning, title: "Stagger budget", message: "steps over 80ms or total over ~300ms feel slow", fix: "30–80ms per item in product UI; first ~5 only (marketing: 100–150ms on 0.5–0.6s entrances)", source: "choreograph/SKILL.md:74–75", check: check_stagger_budget },
+    RuleDef { id: "TM036", slug: "choreography-never-blocks", severity: Severity::Error, title: "Choreography never blocks", message: "delayed items intercepting input", fix: "everything must be clickable as soon as it is visible", source: "choreograph/SKILL.md (Hard Rule 4)", check: check_choreography_blocks },
+    RuleDef { id: "TM037", slug: "fill-mode-both", severity: Severity::Info, title: "Delayed keyframes need fill-mode", message: "items flash their final state during the delay", fix: "animation-fill-mode: both", source: "choreograph/RECIPES.md:42", check: check_fill_mode },
+    RuleDef { id: "TM038", slug: "poplayout-exit", severity: Severity::Info, title: "Exits must free their space", message: "exiting element keeps taking space; siblings wait", fix: "AnimatePresence mode=\"popLayout\" (or absolute at its offset); exits go together, no reverse-stagger", source: "choreograph/SKILL.md:68–69,110", check: check_poplayout_exit },
+    // ---- mobile web
+    RuleDef { id: "TM039", slug: "no-viewport-zoom-lock", severity: Severity::Error, title: "Don't lock viewport zoom", message: "user-scalable=no / maximum-scale=1 is an accessibility failure", fix: "let users zoom; fix the input font size instead", source: "mobile-native (Never Ship)", check: check_zoom_disable },
+    RuleDef { id: "TM040", slug: "input-font-size-zoom", severity: Severity::Warning, title: "Sub-16px inputs zoom the page on iOS", message: "iOS zooms on focus below 16px and never zooms back out", fix: "16px+ on input/textarea/select (or scope up via @media (pointer: coarse))", source: "mobile-native/SKILL.md:100–116", check: check_input_zoom },
+    RuleDef { id: "TM041", slug: "no-100vh", severity: Severity::Error, title: "100vh breaks on mobile", message: "vh is the largest viewport and ignores dynamic chrome", fix: "100dvh app shell / 100svh hero (100vh fallback line alongside dvh is fine)", source: "mobile-native (Never Ship) + fix-layout-shift/CATALOG.md:136–142", check: check_100vh },
+    RuleDef { id: "TM042", slug: "no-dvh-on-hero", severity: Severity::Error, title: "dvh on heroes shifts layout", message: "dvh resizes mid-scroll", fix: "100svh for heroes/marketing (dvh only for overlays tracking the toolbar)", source: "mobile-native (Never Ship)", check: check_dvh_on_hero },
+    RuleDef { id: "TM043", slug: "tap-highlight-transparent", severity: Severity::Info, title: "Kill the tap flash", message: "the gray tap flash is the loudest 'this is a website' signal", fix: "html { -webkit-tap-highlight-color: transparent }", source: "mobile-native/SKILL.md:74–84", check: check_tap_highlight },
+    RuleDef { id: "TM044", slug: "touch-action-manipulation", severity: Severity::Info, title: "Kill the 300ms tap delay", message: "buttons/links without touch-action keep the double-tap-delay", fix: "touch-action: manipulation on button, a, [role=button], .tappable", source: "mobile-native/SKILL.md:124–129", check: check_touch_action },
+    RuleDef { id: "TM045", slug: "touch-action-axes", severity: Severity::Warning, title: "Name the axes touch-action keeps", message: "touch-action: none on scrollable content steals scrolling", fix: "pan-y on a horizontal carousel, pan-x on a vertical sheet handle", source: "mobile-native (Never Ship) + gestures/SKILL.md:104", check: check_touch_action },
+    RuleDef { id: "TM046", slug: "no-touchmove-preventdefault", severity: Severity::Error, title: "No touchmove preventDefault for overscroll", message: "blocks scrolling and forces non-passive listeners", fix: "overscroll-behavior: none (html/body) / contain (inner scrollers)", source: "mobile-native (Never Ship)", check: check_touchmove_prevent },
+    RuleDef { id: "TM047", slug: "no-user-select-on-body", severity: Severity::Error, title: "Don't disable text selection on content", message: "users copy addresses, error messages, order numbers", fix: "user-select: none on buttons/controls only (with -webkit-touch-callout: none)", source: "mobile-native/SKILL.md:189–201", check: check_user_select_body },
+    RuleDef { id: "TM048", slug: "viewport-fit-cover", severity: Severity::Warning, title: "Safe-area insets need viewport-fit=cover", message: "without the meta tag every env() value is 0px", fix: "viewport-fit=cover + env(…, 0px) fallbacks in calc()", source: "mobile-native (Never Ship)", check: check_viewport_fit },
+    // ---- layout shift
+    RuleDef { id: "TM049", slug: "img-needs-dimensions", severity: Severity::Warning, title: "Images need intrinsic dimensions", message: "the classic layout shift source", fix: "width/height attrs (or aspect-ratio) + height: auto; max-width: 100%", source: "fix-layout-shift/CATALOG.md:42–48", check: check_img_dimensions },
+    RuleDef { id: "TM050", slug: "no-fade-mask-shift", severity: Severity::Warning, title: "Never mask a shift with a fade", message: "a fade on content that moves is a slower jump", fix: "reserve space / explicit dimensions / metric-matched fonts", source: "fix-layout-shift (Hard Rule 2)", check: check_fade_mask_shift },
+    RuleDef { id: "TM051", slug: "font-metric-fallback", severity: Severity::Info, title: "Web fonts need metric-matched fallbacks", message: "swap shifts layout without size-adjust overrides", fix: "size-adjust/ascent-override/descent-override (generated, not guessed) + preload above-fold weights", source: "fix-layout-shift/CATALOG.md:11–36", check: check_font_metrics },
+    RuleDef { id: "TM052", slug: "tabular-nums-live-numbers", severity: Severity::Info, title: "Live numbers need tabular-nums", message: "digits of different widths jitter as values update", fix: "font-variant-numeric: tabular-nums", source: "fix-layout-shift/CATALOG.md:78 + ui-cheatsheet", check: check_tabular_nums },
+    RuleDef { id: "TM053", slug: "scrollbar-gutter", severity: Severity::Info, title: "Scroll locks shift the page", message: "removing the scrollbar shifts layout ~15px", fix: "scrollbar-gutter: stable on html", source: "fix-layout-shift/CATALOG.md:131–132", check: check_scrollbar_gutter },
+    RuleDef { id: "TM054", slug: "hydration-null-render", severity: Severity::Warning, title: "Don't render-gate on mount", message: "mount-time content swaps shift layout", fix: "server-safe placeholder at the final size", source: "fix-layout-shift/CATALOG.md:144–156", check: check_hydration_null },
+    // ---- worst-case data
+    RuleDef { id: "TM055", slug: "no-word-break-all", severity: Severity::Warning, title: "word-break: break-all shatters text", message: "breaks headings mid-word", fix: "overflow-wrap: anywhere — breaks only when it has to", source: "break-ui/SKILL.md:106", check: check_word_break },
+    RuleDef { id: "TM056", slug: "grapheme-initials", severity: Severity::Warning, title: "Initials must be grapheme-safe", message: "charAt(0) breaks clusters and suffixes (Jr, II)", fix: "Intl.Segmenter, skip suffixes, fall back to an icon", source: "break-ui/SKILL.md:107", check: check_grapheme_initials },
+    RuleDef { id: "TM057", slug: "img-error-fallback", severity: Severity::Info, title: "Avatars need an error fallback", message: "broken image squares on load failure", fix: "onError → initials; object-fit: cover", source: "break-ui/SKILL.md:114", check: check_img_error_fallback },
+    RuleDef { id: "TM058", slug: "ellipsis-needs-title", severity: Severity::Info, title: "Truncation needs a way to read the rest", message: "ellipsis with no title/tooltip hides the value", fix: "title/tooltip or a full-value view", source: "break-ui/SKILL.md:115", check: check_ellipsis_title },
+    // ---- react native / expo
+    RuleDef { id: "TM059", slug: "rn-no-panresponder", severity: Severity::Error, title: "No PanResponder", message: "imperative drag state, no catchable mid-animation", fix: "Gesture.Pan() from react-native-gesture-handler", source: "animate-expo (Never Ship)", check: check_rn_panresponder },
+    RuleDef { id: "TM060", slug: "rn-no-core-animated", severity: Severity::Error, title: "No core Animated for touch motion", message: "useNativeDriver refuses anything but transform/opacity", fix: "Reanimated worklets on the UI thread", source: "animate-expo (Hard Rule 2)", check: check_rn_core_animated },
+    RuleDef { id: "TM061", slug: "rn-no-runonjs", severity: Severity::Error, title: "No runOnJS", message: "deprecated in Reanimated 4", fix: "scheduleOnRN from react-native-worklets — at thresholds/onEnd, never per frame", source: "animate-expo (Never Ship)", check: check_rn_runonjs },
+    RuleDef { id: "TM062", slug: "rn-shared-value-in-jsx", severity: Severity::Warning, title: "No shared-value get/set in JSX", message: "read is a stale snapshot; write replays mid-reconciliation", fix: "touch shared values only in worklets, handlers and effects (.get()/.set())", source: "animate-expo (Never Ship)", check: check_rn_shared_value_jsx },
+    RuleDef { id: "TM063", slug: "rn-no-entering-virtualized", severity: Severity::Error, title: "No entering= on virtualized rows", message: "recycled rows re-fire the animation on scroll", fix: "animate the container or itemLayoutAnimation", source: "animate-expo (Never Ship) + RECIPES.md:248", check: check_rn_entering_virtualized },
+    RuleDef { id: "TM064", slug: "rn-extrapolation-clamp", severity: Severity::Warning, title: "Clamp scroll-driven interpolation", message: "values drive past their range and content slides out", fix: "Extrapolation.CLAMP", source: "animate-expo/RECIPES.md:228", check: check_rn_extrapolation },
+    RuleDef { id: "TM065", slug: "rn-builders-outside-render", severity: Severity::Info, title: "Hoist entering= builders", message: "builders rebuilt every render", fix: "module scope or useMemo", source: "animate-expo/RECIPES.md:203,235–239", check: check_rn_builders_in_render },
+    RuleDef { id: "TM066", slug: "rn-keyboard-system-curve", severity: Severity::Error, title: "Ride the keyboard's real position", message: "the keyboard runs a private system curve", fix: "react-native-keyboard-controller (useReanimatedKeyboardAnimation)", source: "animate-expo/RECIPES.md:278", check: check_rn_keyboard },
+    RuleDef { id: "TM067", slug: "rn-no-blur-elevation", severity: Severity::Error, title: "Don't animate BlurView/elevation", message: "re-renders the blur/shadow every frame", fix: "crossfade a static layer's opacity", source: "animate-expo (Never Ship)", check: check_rn_blur_elevation },
+    RuleDef { id: "TM068", slug: "rn-transform-order", severity: Severity::Info, title: "transform array order matters", message: "scale before translate multiplies the translation", fix: "translate first unless the multiplication is intended", source: "animate-expo/SKILL.md:101", check: check_rn_transform_order },
+    RuleDef { id: "TM069", slug: "rn-toast-safe-area", severity: Severity::Info, title: "Toasts respect safe areas", message: "hardcoded bottom offsets land under the home indicator", fix: "bottom: insets.bottom + 16", source: "animate-expo/RECIPES.md:362", check: check_rn_toast_insets },
+    RuleDef { id: "TM070", slug: "rn-rubberband-not-hard-stop", severity: Severity::Info, title: "Rubber-band, don't hard-stop", message: "hard walls at boundaries feel broken", fix: "rubberband(…, 0.55) / dragElastic ≈ 0.2", source: "apple-design/SKILL.md:157–160 + gestures", check: check_rn_hard_stop },
+    // ---- swift
+    RuleDef { id: "TM071", slug: "swift-withanimation-same-frame", severity: Severity::Error, title: "withAnimation runs on the event's frame", message: "an async hop before the state change makes UI lag the gesture", fix: "state change synchronously in the callback; Task only for the work after", source: "write-swift/SKILL.md:185", check: check_swift_withanimation },
+    RuleDef { id: "TM072", slug: "swift-visual-effect-no-self", severity: Severity::Warning, title: "No self in @Sendable SwiftUI closures", message: "visualEffect/Shape.path/Layout run off the main thread", fix: "capture the one value: [pulse]", source: "write-swift/SKILL.md:177–183", check: check_swift_visual_effect },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules_found(code: &str) -> Vec<String> {
+        let mut v: Vec<String> = audit(
+            &[AuditInput {
+                path: "test.tsx".into(),
+                code: code.into(),
+            }],
+            true,
+        )
+        .findings
+        .into_iter()
+        .map(|f| f.rule)
+        .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn flags_ease_in() {
+        assert!(rules_found("transition: opacity 200ms ease-in;").contains(&"TM001".to_string()));
+    }
+
+    #[test]
+    fn allows_ease_in_out_keyword_but_flags_weak_builtin() {
+        let found = rules_found("transition: transform 200ms ease-in-out;");
+        assert!(!found.contains(&"TM001".to_string()));
+        assert!(found.contains(&"TM002".to_string())); // built-in ease-in-out is too weak
+    }
+
+    #[test]
+    fn sonner_toast_exception_is_respected() {
+        // .toast { transition: opacity 400ms ease, transform 400ms ease; }
+        let found = rules_found(
+            "/* sonner toast */\n.toast { transition: opacity 400ms ease, transform 400ms ease; }\n@media (prefers-reduced-motion: reduce) { .toast { transition: opacity 200ms ease; } }",
+        );
+        assert!(!found.contains(&"TM002".to_string()), "{found:?}");
+        assert!(!found.contains(&"TM004".to_string()), "{found:?}");
+    }
+
+    #[test]
+    fn flags_scale_zero_all_forms() {
+        assert!(rules_found("initial={{ scale: 0, opacity: 0 }}").contains(&"TM006".to_string()));
+        assert!(rules_found("transform: scale(0);").contains(&"TM006".to_string()));
+        assert!(rules_found("transform: scaleX(0);").contains(&"TM006".to_string()));
+    }
+
+    #[test]
+    fn allows_scale_97() {
+        assert!(!rules_found("initial={{ scale: 0.97, opacity: 0 }}").contains(&"TM006".to_string()));
+    }
+
+    #[test]
+    fn flags_layout_animation_and_sans_clip_path() {
+        assert!(rules_found("transition: width 300ms cubic-bezier(0.23, 1, 0.32, 1);").contains(&"TM018".to_string()));
+        // clip-path is the sanctioned fourth property
+        let found = rules_found(
+            ".tab-indicator { transition: clip-path 250ms cubic-bezier(0.77, 0, 0.175, 1); }\n@media (prefers-reduced-motion: reduce) { .tab-indicator { transition: none; } }",
+        );
+        assert!(!found.contains(&"TM018".to_string()), "{found:?}");
+    }
+
+    #[test]
+    fn accordion_height_is_tolerated_with_note() {
+        let found = rules_found(
+            "// accordion\n.accordion-content { transition: height 200ms cubic-bezier(0.23, 1, 0.32, 1), opacity 200ms cubic-bezier(0.23, 1, 0.32, 1); overflow: hidden; }\n@media (prefers-reduced-motion: reduce) { .accordion-content { transition: opacity 200ms ease; } }",
+        );
+        // flagged with the tolerance note, not as a plain violation
+        assert!(found.contains(&"TM018".to_string()));
+    }
+
+    #[test]
+    fn flags_invented_bezier_allows_recipes() {
+        assert!(rules_found("transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);").contains(&"TM003".to_string()));
+        // recipe curve from gestures/SKILL.md is sanctioned
+        assert!(!rules_found("transition: transform 0.2s cubic-bezier(0.165, 0.84, 0.44, 1);").contains(&"TM003".to_string()));
+    }
+
+    #[test]
+    fn duration_cap_and_exceptions() {
+        assert!(rules_found("transition: opacity 500ms cubic-bezier(0.23, 1, 0.32, 1);").contains(&"TM004".to_string()));
+        // modal budget: 200–500ms is fine
+        let found = rules_found(
+            ".modal { transition: opacity 350ms cubic-bezier(0.23, 1, 0.32, 1), transform 350ms cubic-bezier(0.23, 1, 0.32, 1); }\n@media (prefers-reduced-motion: reduce) { .modal { transition: opacity 200ms ease; } }",
+        );
+        assert!(!found.contains(&"TM004".to_string()), "{found:?}");
+    }
+
+    #[test]
+    fn element_budgets_are_enforced() {
+        let found = rules_found(".tooltip { transition: transform 350ms cubic-bezier(0.23, 1, 0.32, 1), opacity 350ms cubic-bezier(0.23, 1, 0.32, 1); }\n@media (prefers-reduced-motion: reduce) { .tooltip { transition: none; } }");
+        assert!(found.contains(&"TM005".to_string()), "{found:?}"); // tooltip budget is 125–200ms
+    }
+
+    #[test]
+    fn modal_transform_origin_is_exempt() {
+        // "Modals are exempt… Do not report it"
+        let found = rules_found(
+            ".modal { transform-origin: center; transition: opacity 250ms cubic-bezier(0.23, 1, 0.32, 1), transform 250ms cubic-bezier(0.23, 1, 0.32, 1); }\n@media (prefers-reduced-motion: reduce) { .modal { transition: opacity 200ms ease; } }",
+        );
+        assert!(!found.contains(&"TM008".to_string()), "{found:?}");
+    }
+
+    #[test]
+    fn popover_transform_origin_center_is_error() {
+        let found = rules_found(
+            ".popover { transform-origin: center; transition: opacity 200ms cubic-bezier(0.23, 1, 0.32, 1), transform 200ms cubic-bezier(0.23, 1, 0.32, 1); }\n@media (prefers-reduced-motion: reduce) { .popover { transition: none; } }",
+        );
+        assert!(found.contains(&"TM008".to_string()), "{found:?}");
+    }
+
+    #[test]
+    fn keyboard_motion_is_a_disqualifier() {
+        let code = "function CommandPalette() {\n  // cmd+k opens\n  return <div style={{ transition: 'opacity 200ms cubic-bezier(0.23, 1, 0.32, 1)' }} />;\n}";
+        assert!(rules_found(code).contains(&"TM029".to_string()));
+    }
+
+    #[test]
+    fn reduced_motion_blanket_is_flagged() {
+        let code = ".a { transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1); }\n@media (prefers-reduced-motion: reduce) { .a { animation: none; transition: none; } }";
+        assert!(rules_found(code).contains(&"TM026".to_string()));
+    }
+
+    #[test]
+    fn rn_never_ship_is_caught() {
+        let code = "import { PanResponder } from 'react-native';\nconst x = runOnJS(f);";
+        let found = rules_found(code);
+        assert!(found.contains(&"TM059".to_string()));
+        assert!(found.contains(&"TM061".to_string()));
+    }
+
+    #[test]
+    fn clean_code_is_clean() {
+        let code = ".a { transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1), opacity 150ms cubic-bezier(0.23, 1, 0.32, 1); }\n\
+                    @media (prefers-reduced-motion: reduce) { .a { transition: opacity 200ms ease; } }\n\
+                    @media (hover: hover) and (pointer: fine) { .a:hover { opacity: 0.8; } }";
+        let found = rules_found(code);
+        assert!(found.is_empty(), "unexpected findings: {found:?}");
+    }
+
+    #[test]
+    fn catalog_renders_all_rules() {
+        let cat = catalog_markdown();
+        assert!(cat.contains("TM001"));
+        assert!(cat.contains("TM072"));
+    }
+}
