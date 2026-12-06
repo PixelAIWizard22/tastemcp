@@ -7,7 +7,7 @@
 # ~/.local/bin (override with PREFIX=/usr/local/bin). Then:  tastemcp mcp-install opencode
 set -eu
 
-REPO="${REPO:-julian/tastemcp}"
+REPO="${REPO:-PixelAIWizard22/tastemcp}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 BIN="tastemcp"
 
@@ -26,25 +26,27 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "→ tastemcp for $target"
-# releases ship <name>-<target>[.tar.gz]; try bare binary then tarball
-if ! curl -fsSL -o "$tmp/$BIN" "$base/$BIN-$target"; then
-  curl -fsSL -o "$tmp/$BIN.tar.gz" "$base/$BIN-$target.tar.gz"
-  tar -xzf "$tmp/$BIN.tar.gz" -C "$tmp"
-fi
-
-# checksum verification when the release provides one and the tool exists
-if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
-  if curl -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt"; then
-    ( cd "$tmp" && grep "$BIN-$target" checksums.txt > sums.txt || true )
-    if [ -s "$tmp/sums.txt" ]; then
-      if command -v sha256sum >/dev/null 2>&1; then
-        ( cd "$tmp" && sha256sum -c sums.txt --quiet ) || { echo "checksum mismatch — aborting" >&2; exit 1; }
-      else
-        ( cd "$tmp" && shasum -a 256 -c sums.txt --quiet ) || { echo "checksum mismatch — aborting" >&2; exit 1; }
-      fi
-      echo "✓ checksum verified"
+# releases ship <name>-<target>.tar.gz (+ .zip on windows) with per-asset .sha256
+asset="$BIN-$target"
+if ! curl -fsSL -o "$tmp/$BIN" "$base/$asset"; then
+  curl -fsSL -o "$tmp/$asset.tar.gz" "$base/$asset.tar.gz" || {
+    echo "download failed: $base/$asset(.tar.gz)" >&2; exit 1;
+  }
+  # verify the archive against its published sha256 before trusting it
+  if curl -fsSL -o "$tmp/$asset.sha256" "$base/$asset.sha256"; then
+    expected="$(cut -d' ' -f1 < "$tmp/$asset.sha256" | tr -d ' \r\n')"
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual="$(sha256sum "$tmp/$asset.tar.gz" | cut -d' ' -f1)"
+    else
+      actual="$(shasum -a 256 "$tmp/$asset.tar.gz" | cut -d' ' -f1)"
     fi
+    if [ "$expected" != "$actual" ]; then
+      echo "checksum mismatch for $asset — aborting (expected $expected, got $actual)" >&2
+      exit 1
+    fi
+    echo "✓ checksum verified ($asset.sha256)"
   fi
+  tar -xzf "$tmp/$asset.tar.gz" -C "$tmp"
 fi
 
 mkdir -p "$PREFIX"

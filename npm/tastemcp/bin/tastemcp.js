@@ -8,7 +8,7 @@ const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const REPO = "julian/tastemcp";
+const REPO = "PixelAIWizard22/tastemcp";
 const VERSION = require("../package.json").version;
 
 function target() {
