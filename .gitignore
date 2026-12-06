@@ -1,3 +1,4 @@
-/target
+/demo/.film-frames/
+/target/
 Cargo.lock.bak
 .DS_Store
