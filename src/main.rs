@@ -1,4 +1,54 @@
+use std::path::PathBuf;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tastemcp::server::run().await
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        // `tastemcp scan <path…>` — run the infection scanner over files or folders.
+        Some("scan") => {
+            let paths: Vec<PathBuf> = args[1..]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            let paths = if paths.is_empty() {
+                vec![PathBuf::from(".")]
+            } else {
+                paths
+            };
+            let mut files = 0;
+            let mut findings = Vec::new();
+            for p in &paths {
+                let (f, mut v) = tastemcp::safety::scan_path(p);
+                files += f;
+                findings.append(&mut v);
+            }
+            findings.sort_by_key(|f| (f.path.clone(), f.line));
+            println!("tastemcp scan — {files} file(s), {} finding(s)\n", findings.len());
+            for f in &findings {
+                println!(
+                    "{} [{}:{}] {} {}:{} — {}\n    → {}",
+                    f.severity.tag(),
+                    f.rule,
+                    f.severity.as_str(),
+                    f.category,
+                    f.path,
+                    f.line,
+                    f.message,
+                    f.guidance
+                );
+            }
+            let errors = findings
+                .iter()
+                .filter(|f| f.severity == tastemcp::safety::Severity::Error)
+                .count();
+            if findings.is_empty() {
+                println!("clean — no infection patterns found");
+            } else {
+                println!("\n{errors} error-level finding(s). Treat flagged files as hostile.");
+            }
+            std::process::exit(if errors > 0 { 1 } else { 0 });
+        }
+        // default: run the MCP server on stdio
+        _ => tastemcp::server::run().await,
+    }
 }

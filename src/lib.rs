@@ -9,6 +9,7 @@
 
 pub mod knowledge;
 pub mod rules;
+pub mod safety;
 pub mod server;
 pub mod tokens;
 pub mod workflows;
