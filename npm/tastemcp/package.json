@@ -1,0 +1,11 @@
+{
+  "name": "tastemcp",
+  "version": "0.1.0",
+  "description": "Design & animation taste, computable: a 95-rule animation linter, motion tokens, skill knowledge, and a prompt-injection scanner. One static binary — this shim installs it with zero system dependencies.",
+  "bin": { "tastemcp": "bin/tastemcp.js" },
+  "files": ["bin/tastemcp.js", "README.md"],
+  "license": "MIT",
+  "repository": "github:julian/tastemcp",
+  "keywords": ["mcp", "animation", "lint", "design", "ai"],
+  "engines": { "node": ">=18" }
+}

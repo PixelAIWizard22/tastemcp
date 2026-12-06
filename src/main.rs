@@ -6,6 +6,24 @@ async fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         // `tastemcp film …` — the code-made film engine
         Some("film") => tastemcp::film::cli(&args[1..]),
+        // `tastemcp mcp-install [opencode|claude|cursor|zed|json]` — write the
+        // client's MCP registration for it (one command, zero copy-paste).
+        Some("mcp-install") => {
+            let client = args.get(1).map(String::as_str).unwrap_or("json");
+            let print_only = args.iter().any(|a| a == "--print");
+            let binary = if args.iter().any(|a| a == "--name") {
+                "tastemcp".to_string()
+            } else {
+                tastemcp::clients::self_binary()
+            };
+            match tastemcp::clients::install(client, &binary, print_only) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    Ok(())
+                }
+                Err(e) => anyhow::bail!(e),
+            }
+        }
         // `tastemcp tokens [category]` — the resolved token catalog (incl. project overrides)
         Some("tokens") => {
             let cat = args.get(1).map(String::as_str);

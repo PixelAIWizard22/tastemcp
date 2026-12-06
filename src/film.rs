@@ -406,10 +406,17 @@ fn load_fonts() -> Result<Fonts, String> {
     let reg = pick(REG, "TASTEMCP_FONT");
     match (bold, reg) {
         (Some(bold), Some(reg)) => Ok(Fonts { bold, reg }),
-        _ => Err(
-            "no usable TTF font found — install one or point TASTEMCP_FONT / TASTEMCP_FONT_BOLD at .ttf files"
-                .into(),
-        ),
+        // zero-dependency fallback: bundled OFL Manrope (variable — renders its
+        // default instance), so `film` works on a bare container with no fonts.
+        _ => {
+            let f = leak_font(include_bytes!("assets/Manrope.ttf").to_vec()).ok_or(
+                "no usable font: the bundled fallback failed to parse",
+            )?;
+            Ok(Fonts {
+                bold: f.clone(),
+                reg: f,
+            })
+        }
     }
 }
 
@@ -1334,6 +1341,13 @@ mod tests {
         let b = render_frame(&film, &fonts, 2.7);   // mid draw
         assert!(a.encode_png().unwrap().len() > 800);
         assert!(b.encode_png().unwrap().len() > 800);
+    }
+
+    #[test]
+    fn bundled_fallback_font_parses() {
+        // the zero-dependency path: no system fonts needed for `film`
+        let f = leak_font(include_bytes!("assets/Manrope.ttf").to_vec()).expect("bundled Manrope parses");
+        let _ = f.as_scaled(ab_glyph::PxScale::from(32.0));
     }
 
     #[test]

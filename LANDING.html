@@ -157,10 +157,12 @@
 
   <section id="install">
     <h2>Where do I start?</h2>
-    <pre><code>cargo install tastemcp     # or: cargo install --path .
-tastemcp scan src/         # vet third-party skills/prompts
-tastemcp film init         # optional: code-made films
-# MCP: {"mcpServers":{"tastemcp":{"command":"tastemcp"}}}</code></pre>
+    <pre><code>curl -fsSL https://raw.githubusercontent.com/julian/tastemcp/main/install.sh | sh
+tastemcp mcp-install opencode     # or claude | cursor | zed — writes the config for you
+tastemcp scan src/                # vet third-party skills/prompts</code></pre>
+    <p>Zero dependencies: one static binary (4.3MB) whose only linked libraries
+      are the system's own. No Rust, Node, Python, or brew — films even bundle
+      their own font, and ffmpeg stays optional (pure-Rust GIF fallback).</p>
     <p>Tools: <code>audit_animations</code> · <code>audit_report</code> ·
       <code>get_tokens</code> · <code>emit_tokens</code> · <code>route</code> ·
       <code>get_skill</code> · <code>search_skills</code> · <code>list_skills</code> ·

@@ -17,23 +17,27 @@ model follows them. `tastemcp` rebuilds that corpus as a Rust MCP server where t
 The review standards are no longer a PDF-equivalent an agent might skim. They are a test suite
 your code fails.
 
-## Install
+## Install — zero dependencies
+
+No Rust, no Node, no Python, no brew. One static binary (macOS arm64/x86_64,
+Linux musl static, Windows) — the only shared libraries it needs are the
+system's own:
 
 ```sh
-cargo install tastemcp          # once published
-# or, today:
-cargo build --release           # → target/release/tastemcp
+curl -fsSL https://raw.githubusercontent.com/julian/tastemcp/main/install.sh | sh
+# npx alternative for the Node crowd (installs the same binary):
+#   npx tastemcp --help
 ```
 
-Register with your MCP client, e.g. Claude Code / OpenCode / Cursor:
+And registration is one command — it writes your client's config (with a backup):
 
-```json
-{
-  "mcpServers": {
-    "tastemcp": { "command": "tastemcp" }
-  }
-}
+```sh
+tastemcp mcp-install opencode     # or: claude | cursor | zed | json (snippet)
 ```
+
+Contributors can still `cargo install --path .`. ffmpeg stays optional (films
+fall back to a pure-Rust GIF), and `tastemcp film` bundles its own OFL font, so
+it renders even on a container with no fonts installed.
 
 ## What a session looks like
 
