@@ -1924,6 +1924,182 @@ fn check_gs_matchmedia_branches(code: &str) -> Vec<Hit> {
     Vec::new()
 }
 
+// ---- wave 2: lifecycle leaks and per-frame costs. Rules from the upstream
+// catalog that map onto core rules are NOT duplicated here — see the mapping
+// note on the registry (layout-property→TM018, paint-property→TM019,
+// ungated-hover→TM027, state-per-event→TM023).
+
+const FRAME_CTX: &[&str] = &["useframe", "onupdate", "ticker.add", "requestanimationframe", "raf("];
+
+fn check_gs_unmanaged_instance(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let ll = lower(line);
+        let creates = file_has(&ll, &[
+            "new draggable", "new observer", "scrollsmoother.create", "splittext.create", "new splittext",
+        ]);
+        if creates && !file_has(&l, &["gsap.context", "usegsap", ".revert()"]) {
+            hits.push(hit_msg(n, line, "matchMedia/Observer/Draggable/ScrollSmoother/SplitText created outside a context and never torn down".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_unreverted_context(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !(l.contains("gsap.context") || l.contains("usegsap")) || l.contains(".revert") {
+        return Vec::new();
+    }
+    let first = code
+        .lines()
+        .position(|line| {
+            let ll = lower(line);
+            ll.contains("gsap.context") || ll.contains("usegsap")
+        })
+        .unwrap_or(0)
+        + 1;
+    vec![hit_msg(first, "context nothing reverts", "a gsap.context/useGSAP created on mount that nothing reverts leaks every tween it built (revert() restores inline styles)".into())]
+}
+
+fn check_gs_ref_read_in_cleanup(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if l.contains("killtweensof") && l.contains(".current") {
+            hits.push(hit_msg(n, line, "killTweensOf(ref.current) — React has already cleared .current at unmount; kill by selector or inside the context".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_tween_per_frame(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let builds = file_has(&l, &["gsap.to(", "gsap.from(", "gsap.fromto(", "gsap.timeline("]);
+        if builds && near(code, n, 3, FRAME_CTX) {
+            hits.push(hit_msg(n, line, "a tween built every frame — create it once and retarget (quickTo/quickSetter), or drive a motion value".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_allocation_per_frame(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let alloc = file_has(&l, &["new vector3", "new vector2", "new color(", "new matrix4", "new quaternion", "new euler", "new three."]);
+        if alloc && near(code, n, 3, FRAME_CTX) {
+            hits.push(hit_msg(n, line, "an object allocated every frame in Three.js — hoist the scratch Vector/Color/Matrix out of the loop".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_layout_read_per_frame(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let reads = file_has(&l, &["getboundingclientrect", "offsetwidth", "offsetheight", "getcomputedstyle", "innerwidth", "innerheight"]);
+        if reads && near(code, n, 3, FRAME_CTX) {
+            hits.push(hit_msg(n, line, "a layout read in a per-frame callback — forces sync layout each frame; cache it outside the loop".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_late_transform_origin(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let from_vars_move = file_has(&l, &["scale", "rotate", "skew"]);
+        if file_has(&l, &["transformorigin", "svgorigin"]) && from_vars_move {
+            hits.push(hit_msg(n, line, "transform-origin set beside scale/rotate/skew — if the origin sits only in the to-vars, the SVG element lands offset; set it in from-vars or gsap.set it first".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_dangling_listener(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !l.contains("addeventlistener") || l.contains("removeeventlistener") {
+        return Vec::new();
+    }
+    let first = code
+        .lines()
+        .position(|line| lower(line).contains("addeventlistener"))
+        .unwrap_or(0)
+        + 1;
+    vec![hit_msg(first, "addEventListener with no removeEventListener", "listeners are not collected by gsap.context — this one dangles (inline arrow handlers cannot be removed at all)".into())]
+}
+
+fn check_gs_stacked_from(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        if !(l.contains("from(") || l.contains("fromto(") || l.contains("from_to(")) {
+            return;
+        }
+        // target selector/element strings on this line
+        for q in ['"', '\''] {
+            let mut rest = l.as_str();
+            while let Some(a) = rest.find(q) {
+                let after = &rest[a + 1..];
+                if let Some(b) = after.find(q) {
+                    let target = &after[..b];
+                    if !target.is_empty() && (target.starts_with('.') || target.starts_with('#') || target.starts_with('[')) {
+                        if seen.iter().any(|t| t == target) {
+                            hits.push(hit_msg(n, line, format!("a from/fromTo built twice against \"{target}\" — stacked froms fight each other; build once, or kill before rebuilding")));
+                        } else {
+                            seen.push(target.to_string());
+                        }
+                    }
+                    rest = &after[b + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+    hits
+}
+
+fn check_gs_stacked_runs(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let l = lower(code);
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if ll.contains("usegsap(")
+            && ll.contains('[')
+            && !l.contains("revertonupdate")
+            && file_has(&l, &["scrolltrigger", "matchmedia", "observer", "draggable"])
+        {
+            hits.push(hit_msg(n, line, "useGSAP with dependencies rebuilding live instances — without revertOnUpdate each run stacks another ScrollTrigger/Observer".into()));
+        }
+    });
+    hits
+}
+
 // ------------------------------------------------------------- registry ----
 
 pub static RULES: &[RuleDef] = &[
@@ -2025,6 +2201,20 @@ pub static RULES: &[RuleDef] = &[
     RuleDef { id: "GS011", slug: "gs-shared-plugin-id", severity: Severity::Error, title: "Hardcoded plugin #id", message: "two component instances share one MotionPath/MorphSVG id", fix: "namespace ids with useId()", source: "gsap-motion (MIT) `shared-plugin-id`", check: check_gs_shared_plugin_id },
     RuleDef { id: "GS012", slug: "gs-unowned-loop", severity: Severity::Info, title: "Infinite repeat nothing pauses", message: "the ticker stays busy off screen", fix: "pause on leave / IntersectionObserver, or run once", source: "gsap-motion (MIT) `unowned-loop`", check: check_gs_unowned_loop },
     RuleDef { id: "GS013", slug: "gs-matchmedia-never-runs", severity: Severity::Warning, title: "matchMedia missing a branch", message: "one reduced-motion branch leaves a whole audience without animation", fix: "register (prefers-reduced-motion: no-preference) AND (: reduce); the reduce branch sets the end state", source: "gsap-motion (MIT) `matchmedia-never-runs`", check: check_gs_matchmedia_branches },
+    // ---- wave 2: lifecycle leaks & per-frame costs (upstream rules not
+    // duplicated here because a core rule already covers them:
+    // layout-property→TM018, paint-property→TM019, ungated-hover→TM027,
+    // state-per-event→TM023; context-safe-misuse stays a judgment call.)
+    RuleDef { id: "GS014", slug: "gs-unmanaged-instance", severity: Severity::Error, title: "Live instance outside a context", message: "Draggable/Observer/ScrollSmoother/SplitText never torn down", fix: "create inside gsap.context/useGSAP so revert() collects it", source: "gsap-motion (MIT) `unmanaged-instance`", check: check_gs_unmanaged_instance },
+    RuleDef { id: "GS015", slug: "gs-unreverted-context", severity: Severity::Warning, title: "Context nothing reverts", message: "every tween it built leaks across mounts", fix: "return () => ctx.revert() (revert restores inline styles; kill does not)", source: "gsap-motion (MIT) `unreverted-context`", check: check_gs_unreverted_context },
+    RuleDef { id: "GS016", slug: "gs-ref-read-in-cleanup", severity: Severity::Warning, title: "ref.current read in cleanup", message: "React has already cleared it at unmount", fix: "kill by selector, or let the context revert", source: "gsap-motion (MIT) `ref-read-in-cleanup`", check: check_gs_ref_read_in_cleanup },
+    RuleDef { id: "GS017", slug: "gs-tween-per-frame", severity: Severity::Warning, title: "Tween rebuilt every frame", message: "allocation + tween churn inside the frame loop", fix: "build once; retarget with quickTo/quickSetter or a motion value", source: "gsap-motion (MIT) `tween-per-frame`", check: check_gs_tween_per_frame },
+    RuleDef { id: "GS018", slug: "gs-allocation-per-frame", severity: Severity::Warning, title: "Three.js object allocated every frame", message: "per-frame Vector/Color/Matrix churn is pure GC pressure", fix: "hoist one scratch instance outside the loop", source: "gsap-motion (MIT) `allocation-per-frame`", check: check_gs_allocation_per_frame },
+    RuleDef { id: "GS019", slug: "gs-layout-read-per-frame", severity: Severity::Info, title: "Layout read every frame", message: "forces synchronous layout each frame", fix: "cache the measurement outside the loop", source: "gsap-motion (MIT) `layout-read-per-frame`", check: check_gs_layout_read_per_frame },
+    RuleDef { id: "GS020", slug: "gs-late-transform-origin", severity: Severity::Warning, title: "Transform origin beside scale/rotate/skew", message: "origin only in to-vars leaves the element offset (SVG worst)", fix: "set the origin in from-vars, or gsap.set it first (smoothOrigin: false)", source: "gsap-motion (MIT) `late-transform-origin`", check: check_gs_late_transform_origin },
+    RuleDef { id: "GS021", slug: "gs-dangling-listener", severity: Severity::Warning, title: "Listener never removed", message: "gsap.context does not collect listeners — this one dangles", fix: "removeEventListener on teardown (context only collects tweens/triggers/instances)", source: "gsap-motion (MIT) `dangling-listener`", check: check_gs_dangling_listener },
+    RuleDef { id: "GS022", slug: "gs-stacked-from", severity: Severity::Warning, title: "from/fromTo stacked on one target", message: "the second from fights the first's start state", fix: "build once per target, or killTweensOf before rebuilding", source: "gsap-motion (MIT) `stacked-from`", check: check_gs_stacked_from },
+    RuleDef { id: "GS023", slug: "gs-stacked-runs", severity: Severity::Info, title: "useGSAP reruns stack live instances", message: "each dependency change builds another ScrollTrigger/Observer", fix: "revertOnUpdate: true, or scope live instances to a matchMedia", source: "gsap-motion (MIT) `stacked-runs`", check: check_gs_stacked_runs },
 ];
 
 #[cfg(test)]
@@ -2175,7 +2365,26 @@ mod tests {
         let cat = catalog_markdown();
         assert!(cat.contains("TM001"));
         assert!(cat.contains("TM072"));
-        assert!(cat.contains("GS013"));
+        assert!(cat.contains("GS023"));
+    }
+
+    #[test]
+    fn gs_wave2_lifecycle_leaks_fire() {
+        let code = "useEffect(() => {\n  const ctx = gsap.context(() => {});\n  window.addEventListener('resize', onResize);\n  gsap.fromTo('.card', { scale: 0.9, transformOrigin: 'center' }, { scale: 1 });\n  gsap.fromTo('.card', { opacity: 0 }, { opacity: 1 });\n}, []);";
+        let v = rules_found(code);
+        assert!(v.contains(&"GS015".to_string()), "{v:?}"); // no .revert()
+        assert!(v.contains(&"GS021".to_string()), "{v:?}"); // dangling listener
+        assert!(v.contains(&"GS020".to_string()), "{v:?}"); // origin beside scale
+        assert!(v.contains(&"GS022".to_string()), "{v:?}"); // stacked .card froms
+    }
+
+    #[test]
+    fn gs_per_frame_costs_fire() {
+        let code = "useFrame(() => {\n  const v = new THREE.Vector3();\n  const tween = gsap.to(node, { x: 1 });\n  const r = node.getBoundingClientRect();\n});";
+        let v = rules_found(code);
+        assert!(v.contains(&"GS017".to_string()), "{v:?}");
+        assert!(v.contains(&"GS018".to_string()), "{v:?}");
+        assert!(v.contains(&"GS019".to_string()), "{v:?}");
     }
 
     #[test]

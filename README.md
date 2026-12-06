@@ -83,10 +83,13 @@ The motion dogfoods the token service: enter curves come from `get_tokens`
 ## The tools
 
 - **`audit_animations(code, path?, strict?)`** — the rule engine. Deterministic findings,
-  each with severity, line, excerpt, reason and fix: **85 rules** — `TM001–TM072` (core
+  each with severity, line, excerpt, reason and fix: **95 rules** — `TM001–TM072` (core
   corpus: easing, physicality, choreography, mobile-web, layout-shift, worst-case data,
-  RN/Expo, SwiftUI) and `GS001–GS013` (GSAP lifecycle: orphan tweens, unregistered plugins,
-  shipped dev tooling, eased scrubs, per-item triggers…). Sanctioned exceptions are encoded:
+  RN/Expo, SwiftUI) and `GS001–GS023` (GSAP lifecycle: orphan tweens, unregistered plugins,
+  shipped dev tooling, eased scrubs, per-item triggers, dangling listeners,
+  per-frame allocations, stacked froms… — upstream rules that map onto core
+  rules aren't duplicated: layout-property→TM018, paint-property→TM019,
+  ungated-hover→TM027, state-per-event→TM023). Sanctioned exceptions are encoded:
   `clip-path` ("the sanctioned fourth"), accordion `height`, modals exempt from the
   trigger-origin rule, Sonner's 400ms `ease` toast, hold-to-confirm's 2s `linear` fill.
   Deliberate violations waive with `<RULE>-ok — reason` on the line or 8 lines above.

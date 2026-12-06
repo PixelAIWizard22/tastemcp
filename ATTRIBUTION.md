@@ -32,7 +32,10 @@ film engine is a from-scratch design inspired by the approach.
 ## 3. Provenance in the rule engine
 
 - `TM001–TM072` — semantics from the Emil Kowalski corpus (`source` field per rule).
-- `GS001–GS013` — lifecycle rule semantics from gsap-motion's audit (MIT).
+- `GS001–GS023` — lifecycle rule semantics from gsap-motion's audit (MIT);
+  upstream rules already covered by core rules are mapped, not duplicated
+  (layout-property→TM018, paint-property→TM019, ungated-hover→TM027,
+  state-per-event→TM023).
   Upstream measured per-rule precision on a 14-project public corpus and drops
   error rules below 95% precision to warn; we preserve that discipline and
   carry the waivers mechanic (`<RULE>-ok — reason`) across all rule sets.
