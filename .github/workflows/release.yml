@@ -1,19 +1,29 @@
 # Static release binaries — the "no dependency installation" pipeline.
-# On a v* tag: build one binary per target (Linux = musl, fully static),
-# checksum them, and attach everything to the release.
-#
-# NOTE: untested until the first tag push (v0.1.0) — verify then.
+# On a v* tag: create the release, build one binary per target
+# (Linux = musl, fully static), checksum them, attach everything.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  # the upload action needs a release object to exist for the tag
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+
   upload-assets:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +51,7 @@ jobs:
           archive: tastemcp-$target
           token: ${{ secrets.GITHUB_TOKEN }}
 
-  # ship the installer + npm shim next to the binaries
+  # ship the installer next to the binaries
   attach-scripts:
     needs: upload-assets
     runs-on: ubuntu-latest
