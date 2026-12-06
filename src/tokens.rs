@@ -124,9 +124,82 @@ pub static EASINGS: &[Easing] = &[
         css: "cubic-bezier(0.25, 1, 0.5, 1)",
         bezier: (0.25, 1.0, 0.5, 1.0),
         tier: "recipe",
-        intent: "Motion crossfade container resizing (duration 0.27)",
+        intent: "Motion crossfade container resizing (duration 0.27); same curve as the gate pack's ease-out-quart",
         source: "choreograph/RECIPES.md",
     },
+    // --- gate pack family (propiter/motion-craft, Apache-2.0 — see ATTRIBUTION.md)
+    Easing {
+        name: "ease-out-expo",
+        css: "cubic-bezier(0.16, 1, 0.30, 1)",
+        bezier: (0.16, 1.0, 0.30, 1.0),
+        tier: "pack",
+        intent: "gate-pack entrance workhorse (modal/toast/dropdown opening)",
+        source: "packs/gate.md",
+    },
+    Easing {
+        name: "ease-out-quint",
+        css: "cubic-bezier(0.22, 1, 0.36, 1)",
+        bezier: (0.22, 1.0, 0.36, 1.0),
+        tier: "pack",
+        intent: "gate-pack dramatic soft landing",
+        source: "packs/gate.md",
+    },
+    Easing {
+        name: "ease-out-quart",
+        css: "cubic-bezier(0.25, 1, 0.50, 1)",
+        bezier: (0.25, 1.0, 0.50, 1.0),
+        tier: "pack",
+        intent: "gate-pack tooltip/popover curve; short transitions on hover/colour",
+        source: "packs/gate.md",
+    },
+    Easing {
+        name: "ease-in-out-cubic",
+        css: "cubic-bezier(0.65, 0, 0.35, 1)",
+        bezier: (0.65, 0.0, 0.35, 1.0),
+        tier: "pack",
+        intent: "gate-pack on-screen move/morph (reorder, resize)",
+        source: "packs/gate.md",
+    },
+    Easing {
+        name: "ease-in-out-quart",
+        css: "cubic-bezier(0.76, 0, 0.24, 1)",
+        bezier: (0.76, 0.0, 0.24, 1.0),
+        tier: "pack",
+        intent: "gate-pack stronger symmetric move",
+        source: "packs/gate.md",
+    },
+    Easing {
+        name: "ease-in-quint",
+        css: "cubic-bezier(0.64, 0, 0.78, 0)",
+        bezier: (0.64, 0.0, 0.78, 0.0),
+        tier: "pack",
+        intent: "the ONE sanctioned ease-in: accelerating fully off-screen (exits only, ~30% faster than entrance)",
+        source: "packs/gate.md",
+    },
+    Easing {
+        name: "ease-back-out",
+        css: "cubic-bezier(0.34, 1.56, 0.64, 1)",
+        bezier: (0.34, 1.56, 0.64, 1.0),
+        tier: "pack",
+        intent: "playful overshoot — rare, never on professional surfaces, never twice in one component",
+        source: "packs/gate.md",
+    },
+];
+
+/// GSAP named eases (different ecosystem from the CSS curves — a GSAP
+/// `power3.out` is never a "weak builtin"). Values from the gsap pack.
+pub static GSAP: &[Const] = &[
+    Const { name: "power2.out",  value: "quick start, soft landing",   intent: "default entrance ease", source: "packs/gsap.md" },
+    Const { name: "power3.out",  value: "sharper, expensive-feeling",  intent: "cinematic (600–900ms) / premium (350–500ms) intents", source: "packs/gsap.md" },
+    Const { name: "power4.out",  value: "sharpest arrival",            intent: "one dramatic moment", source: "packs/gsap.md" },
+    Const { name: "power2.in",   value: "gathers, then leaves",        intent: "exits only", source: "packs/gsap.md" },
+    Const { name: "power2.inOut", value: "symmetric",                  intent: "moving between two resting states", source: "packs/gsap.md" },
+    Const { name: "none",        value: "mechanical, constant",        intent: "anything looping, scrub, marquee — a non-none ease shows the seam", source: "packs/gsap.md" },
+    Const { name: "back.out(1.4)", value: "overshoot",                 intent: "playful — one element at a time", source: "packs/gsap.md" },
+    Const { name: "elastic.out(1, 0.4)", value: "wobble",              intent: "rare; reads as a toy", source: "packs/gsap.md" },
+    Const { name: "sine.inOut",  value: "gentle breath",               intent: "ambient loops", source: "packs/gsap.md" },
+    Const { name: "expo.out",    value: "dramatic arrival",            intent: "one hero beat (cinematic)", source: "packs/gsap.md" },
+    Const { name: "brand",       value: "CustomEase.create(\"brand\", \"M0,0 C0.16,1 0.3,1 1,1\")", intent: "house curve", source: "packs/gsap.md" },
 ];
 
 pub static DURATIONS: &[Duration] = &[
@@ -267,7 +340,8 @@ pub static PERF: &[Const] = &[
     Const { name: "composite-tier",   value: "transform, opacity",         intent: "composite only — the safe properties", source: "animation-performance/SKILL.md" },
     Const { name: "paint-tier",       value: "box-shadow, border-radius, color", intent: "paint + composite — animate filter: drop-shadow() instead of box-shadow", source: "animation-performance/SKILL.md" },
     Const { name: "layout-tier",      value: "width, height, padding, margin, top, left, border-width", intent: "layout + paint + composite — swap to scale()/translate()", source: "animation-performance/SKILL.md" },
-    Const { name: "blur-cap",         value: "animated blur() under 20px (2–5px enough)", intent: "heavy blur is expensive, especially Safari", source: "animation-performance + performance-cheatsheet" },
+    Const { name: "blur-cap",         value: "animated blur() ≤ 8px and brief (2–5px softens a crossfade); hard ceiling 20px", intent: "heavy blur is expensive, especially Safari", source: "animation-performance + packs/gate.md" },
+    Const { name: "exit-ratio",       value: "exits run 60–70% of entrance duration", intent: "reconciled across corpora: Emil '~20% faster', gate '~30% faster', gsap '60–70%' — one tunable here", source: "reconciled: emil-design-eng + packs/gate.md + packs/gsap.md" },
     Const { name: "motion-14_2",      value: "motion ≥ 14.2",             intent: "x/y/scale/rotate shorthands are hardware-accelerated only from 14.2; layout/layoutId/onUpdate/transformTemplate/inertia stay main-thread in every version", source: "animation-performance/SKILL.md" },
     Const { name: "render-budget",    value: "1 React render per frame",   intent: "a re-render every 16.7ms blows the budget alone — write refs/motion values instead of setState in handlers", source: "animation-performance/SKILL.md" },
     Const { name: "will-change",      value: "will-change: transform, only once you see it", intent: "never on * or large containers; every promoted layer costs GPU memory", source: "animation-performance + performance-cheatsheet" },
@@ -398,6 +472,9 @@ pub fn query(category: Option<&str>, element: Option<&str>, name: Option<&str>) 
     }
     if want("perf") | want("performance") {
         items.extend(PERF.iter().filter(|c| matches(c.name, name)).map(|c| cjson(c, "perf")));
+    }
+    if want("gsap") {
+        items.extend(GSAP.iter().filter(|c| matches(c.name, name)).map(|c| cjson(c, "gsap")));
     }
 
     json!({
@@ -593,6 +670,14 @@ mod tests {
     fn hidden_state_falls_back_to_element_intent() {
         let v = query(None, Some("dropdown"), None);
         assert!(v["hidden_state"].is_object(), "dropdown should resolve a hidden state");
+    }
+
+    #[test]
+    fn gsap_namespace_and_exit_ratio() {
+        let v = query(Some("gsap"), None, Some("power3"));
+        assert_eq!(v["items"][0]["name"], "power3.out");
+        let p = query(Some("perf"), None, Some("exit-ratio"));
+        assert!(p["items"][0]["value"].as_str().unwrap().contains("60–70%"));
     }
 
     #[test]

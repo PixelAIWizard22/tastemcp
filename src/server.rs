@@ -129,6 +129,10 @@ impl TasteMcp {
         for sh in knowledge::SHEETS {
             out.push_str(&format!("- **{}**\n", sh.name));
         }
+        out.push_str("\n# Packs (clean-room distillations of vetted third-party corpora)\n\n");
+        for p in knowledge::PACKS {
+            out.push_str(&format!("- **{}** — {}  _(src: {})_\n", p.name, p.summary, p.source));
+        }
         out.push_str("\nNext: `get_skill(name)` — add `section` to slice, or `route(intent)` to choose.");
         Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
     }
@@ -138,6 +142,23 @@ impl TasteMcp {
         description = "Load design/animation knowledge by skill name. Pass `section` to receive only that part (e.g. 'Easing and duration') instead of the whole document. List a skill's sections by calling with no section and reading its outline, or use `search_skills`."
     )]
     async fn get_skill(&self, Parameters(args): Parameters<GetSkillArgs>) -> Result<CallToolResult, McpError> {
+        // packs (clean-room distillations) are reachable through the same door
+        if let Some(pack) = knowledge::find_pack(&args.name) {
+            let body = match &args.section {
+                Some(sec) => knowledge::sections(pack.text)
+                    .into_iter()
+                    .find(|s| s.heading.to_ascii_lowercase().contains(&sec.to_ascii_lowercase()))
+                    .map(|s| s.render())
+                    .ok_or_else(|| {
+                        McpError::invalid_params(
+                            format!("no section '{sec}' in pack '{}'", args.name),
+                            None,
+                        )
+                    })?,
+                None => knowledge::pack_full(pack),
+            };
+            return Ok(CallToolResult::success(vec![ContentBlock::text(body)]));
+        }
         let skill = knowledge::find(&args.name).ok_or_else(|| {
             McpError::invalid_params(format!("unknown skill '{}'; see list_skills", args.name), None)
         })?;
@@ -205,6 +226,17 @@ impl TasteMcp {
             for sec in knowledge::sections(sh.text) {
                 if sec.body.to_ascii_lowercase().contains(&args.query.to_ascii_lowercase()) {
                     out.push_str(&format!("- **{}** / {} — (see `get_skill` doc)\n", sh.name, sec.heading));
+                    n += 1;
+                }
+            }
+        }
+        for p in knowledge::PACKS {
+            for sec in knowledge::sections(p.text) {
+                let q = args.query.to_ascii_lowercase();
+                if sec.heading.to_ascii_lowercase().contains(&q)
+                    || sec.body.to_ascii_lowercase().contains(&q)
+                {
+                    out.push_str(&format!("- **pack:{}** / {} — {}\n", p.name, sec.heading, p.summary));
                     n += 1;
                 }
             }
@@ -447,6 +479,13 @@ impl ServerHandler for TasteMcp {
                 );
             }
         }
+        for p in knowledge::PACKS {
+            resources.push(
+                Resource::new(format!("skill://packs/{}", p.name), format!("pack / {}", p.name))
+                    .with_mime_type("text/markdown")
+                    .with_description(p.summary),
+            );
+        }
         for sh in knowledge::SHEETS {
             resources.push(
                 Resource::new(format!("skill://sheets/{}", sh.name), sh.name)
@@ -470,6 +509,15 @@ impl ServerHandler for TasteMcp {
         if uri == RULES_URI {
             return Ok(ReadResourceResult::new(vec![ResourceContents::text(
                 rules::catalog_markdown(),
+                uri,
+            )])
+            .into());
+        }
+        if let Some(rest) = uri.strip_prefix("skill://packs/") {
+            let p = knowledge::find_pack(rest)
+                .ok_or_else(|| McpError::resource_not_found("unknown pack", None))?;
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                knowledge::pack_full(p),
                 uri,
             )])
             .into());

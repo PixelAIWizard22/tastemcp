@@ -93,13 +93,38 @@ pub struct AuditReport {
 
 /// Scan one source (or several) and return structured findings.
 /// `strict` also reports `info`-level advisory findings.
+///
+/// **Waivers** (borrowed from gsap-motion's discipline): a comment containing
+/// `<RULE>-ok — reason` on the flagged line or in the 8 lines above it waives
+/// that one rule there. A waiver without a reason is a rule switched off, not
+/// answered — the scan cannot check the reason, a reviewer must.
 pub fn audit(inputs: &[AuditInput], strict: bool) -> AuditReport {
     let mut findings = Vec::new();
     let mut files = Vec::new();
     for input in inputs {
         files.push(input.path.clone());
+
+        // collect waivers: `<RULEID>-ok` anywhere in a line
+        let mut waivers: Vec<(String, usize)> = Vec::new();
+        for (i, line) in input.code.lines().enumerate() {
+            let l = line.to_ascii_lowercase();
+            for r in RULES {
+                if l.contains(&format!("{}-ok", r.id.to_ascii_lowercase())) {
+                    waivers.push((r.id.to_string(), i + 1));
+                }
+            }
+        }
+        let waived = |rule: &str, line: usize| -> bool {
+            waivers
+                .iter()
+                .any(|(id, at)| id == rule && line >= *at && line <= at + 8)
+        };
+
         for rule in RULES {
             for hit in (rule.check)(&input.code) {
+                if waived(rule.id, hit.line) {
+                    continue;
+                }
                 let severity = hit.severity.unwrap_or(rule.severity);
                 if severity == Severity::Info && !strict {
                     continue;
@@ -286,7 +311,7 @@ fn is_motion_line(l: &str) -> bool {
 }
 
 /// The sanctioned curve set: the three core tokens + the recipe-level curves
-/// the corpus itself uses verbatim.
+/// the corpus itself uses verbatim + the gate pack's curve family.
 const CANONICAL_BEZIERS: &[[f64; 4]] = &[
     [0.23, 1.0, 0.32, 1.0],
     [0.77, 0.0, 0.175, 1.0],
@@ -294,6 +319,13 @@ const CANONICAL_BEZIERS: &[[f64; 4]] = &[
     [0.165, 0.84, 0.44, 1.0],
     [0.645, 0.045, 0.355, 1.0],
     [0.25, 1.0, 0.5, 1.0],
+    // gate pack family (motion-craft, Apache-2.0)
+    [0.16, 1.0, 0.30, 1.0],
+    [0.22, 1.0, 0.36, 1.0],
+    [0.65, 0.0, 0.35, 1.0],
+    [0.76, 0.0, 0.24, 1.0],
+    [0.64, 0.0, 0.78, 0.0],
+    [0.34, 1.56, 0.64, 1.0],
 ];
 
 fn canonical_curve(vals: &[f64]) -> bool {
@@ -1681,6 +1713,216 @@ fn check_swift_visual_effect(code: &str) -> Vec<Hit> {
     hits
 }
 
+// --------------------------------------------------- gsap lifecycle ----
+// Sources: mehShekari/gsap-motion (MIT) audit rule semantics, rebuilt as
+// line/file heuristics. Upstream measured per-rule precision on a 14-project
+// corpus (see ATTRIBUTION.md). Rule-wave 1: the lifecycle failures that never
+// throw. Remaining upstream rules (stacked-runs, context-safe-*, late-
+// transform-origin, …) land in wave 2.
+
+fn reactish(l: &str) -> bool {
+    file_has(
+        l,
+        &["from \"react\"", "from 'react'", "useeffect", "useref", "usestate", "\"use client\"", "useclient"],
+    )
+}
+
+fn check_gs_orphan_tween(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !(reactish(&l) && l.contains("gsap.")) {
+        return Vec::new();
+    }
+    if file_has(&l, &["usegsap", "gsap.context", "gsap.context(", "contextsafe"]) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if !is_comment(line) && lower(line).contains("gsap.") {
+            hits.push(hit_msg(n, line, "tween created outside useGSAP/gsap.context in React — never reverted, doubled by StrictMode".into()));
+        }
+    });
+    hits
+}
+
+const GSAP_PLUGINS: &[&str] = &[
+    "scrolltrigger", "flip", "morphsvg", "drawsvg", "motionpath", "draggable", "observer", "splittext", "scrollsmoother",
+];
+
+fn check_gs_unregistered_plugin(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if l.contains("gsap.registerplugin") {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let ll = lower(line);
+        if (ll.contains("from \"gsap/") || ll.contains("from 'gsap/") || ll.contains("require(\"gsap/"))
+            && GSAP_PLUGINS.iter().any(|p| ll.contains(p))
+        {
+            hits.push(hit_msg(n, line, "plugin imported but never passed to gsap.registerPlugin — its properties are silently ignored (if registration lives in another file, waive: GS002-ok — reason)".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_dev_tool(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let dev_guarded = file_has(&l, &["process.env", "import.meta.env", "dev &&", "isdev"]);
+        if (l.contains("markers: true") || l.contains("markers:true")) && !dev_guarded {
+            hits.push(hit_msg(n, line, "unconditional ScrollTrigger markers shipped to production".into()));
+        }
+        if (l.contains("gsapdevtools") || l.contains("motionpathhelper")) && l.contains("import") {
+            hits.push(hit_msg(n, line, "dev tooling imported statically — it ships in the bundle".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_never_completes(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !(l.contains("oncomplete") && (l.contains("repeat: -1") || l.contains("repeat:-1") || l.contains("repeat: infinity"))) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if !is_comment(line) && lower(line).contains("oncomplete") {
+            hits.push(hit_msg(n, line, "onComplete beside a repeat: -1 — the callback can never run".into()));
+        }
+    });
+    hits
+}
+
+fn infinite_line(l: &str) -> bool {
+    l.contains("repeat: -1") || l.contains("repeat:-1") || l.contains("repeat: infinity") || l.contains("repeat:-1")
+}
+
+fn check_gs_eased_loop(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if infinite_line(&l) && l.contains("ease") && !file_has(&l, &["ease: \"none\"", "ease: 'none'", "ease:\"none\""]) {
+            hits.push(hit_msg(n, line, "infinite repeat with an ease — the seam becomes visible every loop; use ease: \"none\"".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_eased_scrub(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if l.contains("scrub") && l.contains("ease") && !file_has(&l, &["ease: \"none\"", "ease: 'none'", "ease:\"none\""]) {
+            hits.push(hit_msg(n, line, "easing inside a scrubbed ScrollTrigger — it fights the scrollbar; use ease: \"none\"".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_trigger_per_item(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        let l = lower(line);
+        if l.contains("scrolltrigger") && near(code, n, 4, &["foreach", ".map(", "for (", "for("]) {
+            hits.push(hit_msg(n, line, "a ScrollTrigger per item in a loop — one trigger + stagger for the group".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_delay_chain(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !l.contains("gsap") {
+        return Vec::new();
+    }
+    let count = l.matches("delay:").count() + l.matches("delay=").count();
+    if count >= 3 {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("delay:"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "3+ tweens sequenced by delay", "a delay chain is a timeline nobody can retime — build one timeline with labels/relative positions".into())];
+    }
+    Vec::new()
+}
+
+fn check_gs_tween_per_event(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let handler = file_has(&l, &["pointermove", "mousemove", "onwheel", "wheel", "onscroll", "addEventListener('scroll'", "addEventListener(\"scroll\""]);
+        if l.contains("gsap.") && (handler || near(code, n, 3, &["pointermove", "mousemove", "onwheel"])) {
+            hits.push(hit_msg(n, line, "a tween allocated on every pointer/scroll/wheel event — use quickTo/quickSetter or one tween retargeted".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_barrel_import(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if !is_comment(line) && line.contains("gsap/all") {
+            hits.push(hit_msg(n, line, "importing from gsap/all pulls every plugin into the bundle".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_shared_plugin_id(code: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    each_line(code, |n, line| {
+        if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        let plugin = file_has(&l, &["motionpath", "morphsvg", "path: \"#", "path: '#"]);
+        let hardcoded = l.contains("\"#") || l.contains("'#");
+        if plugin && hardcoded {
+            hits.push(hit_msg(n, line, "hardcoded #id in MotionPath/MorphSVG config — two instances of the component share it; namespace with useId()".into()));
+        }
+    });
+    hits
+}
+
+fn check_gs_unowned_loop(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !infinite_line(&l) || l.contains("pause") {
+        return Vec::new();
+    }
+    let first = code
+        .lines()
+        .position(|line| infinite_line(&lower(line)))
+        .unwrap_or(0)
+        + 1;
+    vec![hit_msg(first, "repeat: -1", "an infinite repeat nothing pauses keeps the ticker busy off screen — pause on leave, or run once".into())]
+}
+
+fn check_gs_matchmedia_branches(code: &str) -> Vec<Hit> {
+    let l = lower(code);
+    if !l.contains("matchmedia") {
+        return Vec::new();
+    }
+    let no_pref = l.contains("prefers-reduced-motion: no-preference");
+    let reduce = l.contains("prefers-reduced-motion: reduce");
+    if no_pref != reduce {
+        let first = code
+            .lines()
+            .position(|line| lower(line).contains("matchmedia"))
+            .unwrap_or(0)
+            + 1;
+        return vec![hit_msg(first, "matchMedia with one reduced-motion branch", "register BOTH conditions (no-preference AND reduce) — a reduced-only branch leaves everyone's animation dead".into())];
+    }
+    Vec::new()
+}
+
 // ------------------------------------------------------------- registry ----
 
 pub static RULES: &[RuleDef] = &[
@@ -1768,6 +2010,20 @@ pub static RULES: &[RuleDef] = &[
     // ---- swift
     RuleDef { id: "TM071", slug: "swift-withanimation-same-frame", severity: Severity::Error, title: "withAnimation runs on the event's frame", message: "an async hop before the state change makes UI lag the gesture", fix: "state change synchronously in the callback; Task only for the work after", source: "write-swift/SKILL.md:185", check: check_swift_withanimation },
     RuleDef { id: "TM072", slug: "swift-visual-effect-no-self", severity: Severity::Warning, title: "No self in @Sendable SwiftUI closures", message: "visualEffect/Shape.path/Layout run off the main thread", fix: "capture the one value: [pulse]", source: "write-swift/SKILL.md:177–183", check: check_swift_visual_effect },
+    // ---- gsap lifecycle (distilled from mehShekari/gsap-motion, MIT)
+    RuleDef { id: "GS001", slug: "gs-orphan-tween", severity: Severity::Error, title: "GSAP tween outside a context (React)", message: "never reverted, doubled by StrictMode", fix: "useGSAP(...) or gsap.context(fn, root) with revert()", source: "gsap-motion (MIT) `orphan-tween`", check: check_gs_orphan_tween },
+    RuleDef { id: "GS002", slug: "gs-unregistered-plugin", severity: Severity::Error, title: "Plugin never registered", message: "an unregistered plugin's properties are silently ignored", fix: "gsap.registerPlugin(...) at module scope (waive if registered in another file)", source: "gsap-motion (MIT) `unregistered-plugin`", check: check_gs_unregistered_plugin },
+    RuleDef { id: "GS003", slug: "gs-dev-tool-shipped", severity: Severity::Error, title: "Dev tooling shipped", message: "markers/GSDevTools in production code", fix: "guard with a dev condition or remove before shipping", source: "gsap-motion (MIT) `dev-tool-shipped`", check: check_gs_dev_tool },
+    RuleDef { id: "GS004", slug: "gs-never-completes", severity: Severity::Error, title: "onComplete beside repeat: -1", message: "the callback can never fire", fix: "drop the callback or stop the loop", source: "gsap-motion (MIT) `never-completes`", check: check_gs_never_completes },
+    RuleDef { id: "GS005", slug: "gs-eased-loop", severity: Severity::Warning, title: "Eased infinite loop", message: "a non-none ease makes the loop seam visible", fix: "ease: \"none\" on anything that repeats", source: "gsap-motion (MIT) `eased-loop`", check: check_gs_eased_loop },
+    RuleDef { id: "GS006", slug: "gs-eased-scrub", severity: Severity::Warning, title: "Easing inside a scrubbed trigger", message: "the ease fights the scrollbar", fix: "ease: \"none\" when scrub is set; smoothing lives in scrub: 1", source: "gsap-motion (MIT) `eased-scrub`", check: check_gs_eased_scrub },
+    RuleDef { id: "GS007", slug: "gs-trigger-per-item", severity: Severity::Warning, title: "ScrollTrigger per item", message: "N triggers in a loop cost N refreshes", fix: "one trigger + stagger for the group", source: "gsap-motion (MIT) `trigger-per-item`", check: check_gs_trigger_per_item },
+    RuleDef { id: "GS008", slug: "gs-delay-chain", severity: Severity::Warning, title: "Tweens sequenced by delay", message: "a delay chain is a timeline nobody can retime", fix: "one timeline with labels and relative positions", source: "gsap-motion (MIT) `delay-chain`", check: check_gs_delay_chain },
+    RuleDef { id: "GS009", slug: "gs-tween-per-event", severity: Severity::Error, title: "Tween allocated per event", message: "a new tween per pointer/scroll/wheel event leaks and stutters", fix: "quickTo/quickSetter, or retarget one tween", source: "gsap-motion (MIT) `tween-per-event`", check: check_gs_tween_per_event },
+    RuleDef { id: "GS010", slug: "gs-barrel-import", severity: Severity::Warning, title: "gsap/all barrel import", message: "pulls every plugin into the bundle", fix: "import the plugins you use", source: "gsap-motion (MIT) `barrel-import`", check: check_gs_barrel_import },
+    RuleDef { id: "GS011", slug: "gs-shared-plugin-id", severity: Severity::Error, title: "Hardcoded plugin #id", message: "two component instances share one MotionPath/MorphSVG id", fix: "namespace ids with useId()", source: "gsap-motion (MIT) `shared-plugin-id`", check: check_gs_shared_plugin_id },
+    RuleDef { id: "GS012", slug: "gs-unowned-loop", severity: Severity::Info, title: "Infinite repeat nothing pauses", message: "the ticker stays busy off screen", fix: "pause on leave / IntersectionObserver, or run once", source: "gsap-motion (MIT) `unowned-loop`", check: check_gs_unowned_loop },
+    RuleDef { id: "GS013", slug: "gs-matchmedia-never-runs", severity: Severity::Warning, title: "matchMedia missing a branch", message: "one reduced-motion branch leaves a whole audience without animation", fix: "register (prefers-reduced-motion: no-preference) AND (: reduce); the reduce branch sets the end state", source: "gsap-motion (MIT) `matchmedia-never-runs`", check: check_gs_matchmedia_branches },
 ];
 
 #[cfg(test)]
@@ -1918,5 +2174,50 @@ mod tests {
         let cat = catalog_markdown();
         assert!(cat.contains("TM001"));
         assert!(cat.contains("TM072"));
+        assert!(cat.contains("GS013"));
+    }
+
+    #[test]
+    fn waivers_suppress_one_rule_locally() {
+        let code = ".a { transition: all 200ms ease-in; }\n\
+                    // TM017-ok — the `all` here is deliberate for a theme swap\n\
+                    .b { transition: all 200ms ease-in; }";
+        let mut v = audit(
+            &[AuditInput { path: "t.css".into(), code: code.into() }],
+            true,
+        )
+        .findings;
+        v.sort_by_key(|f| f.line);
+        let tm017: Vec<usize> = v
+            .iter()
+            .filter(|f| f.rule == "TM017")
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(tm017, vec![1], "waiver at line 2 must cover line 3 only, got {tm017:?}");
+    }
+
+    #[test]
+    fn gsap_lifecycle_rules_fire() {
+        let code = "import { ScrollTrigger } from 'gsap/ScrollTrigger';\n\
+                    import { GSDevTools } from 'gsap/GSDevTools';\n\
+                    useGSAP(() => {});\n\
+                    gsap.to('#dot', { motionPath: '#track', markers: true });";
+        let v = rules_found(code);
+        assert!(v.contains(&"GS002".to_string()), "{v:?}");
+        assert!(v.contains(&"GS003".to_string()), "{v:?}");
+        assert!(v.contains(&"GS011".to_string()), "{v:?}");
+    }
+
+    #[test]
+    fn gsap_matchmedia_needs_both_branches() {
+        let code = "gsap.matchMedia().add('(prefers-reduced-motion: reduce)', () => { gsap.set('.a', { opacity: 1 }); });";
+        assert!(rules_found(code).contains(&"GS013".to_string()));
+    }
+
+    #[test]
+    fn gate_pack_curves_are_canonical() {
+        // motion-craft's workhorse curve must not be flagged as invented
+        let found = rules_found(".a { transition: transform 200ms cubic-bezier(0.16, 1, 0.30, 1); }\n@media (prefers-reduced-motion: reduce) { .a { transition: opacity 200ms ease; } }");
+        assert!(!found.contains(&"TM003".to_string()), "{found:?}");
     }
 }

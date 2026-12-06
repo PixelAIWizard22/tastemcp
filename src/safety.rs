@@ -636,6 +636,13 @@ mod tests {
                 }
             }
         }
+        for p in crate::knowledge::PACKS {
+            for f in scan(&format!("packs/{}", p.name), p.text) {
+                if f.category != "pattern-mention" {
+                    dirty.push(format!("{} {} [{}]", f.path, f.line, f.category));
+                }
+            }
+        }
         assert!(dirty.is_empty(), "corpus infection:\n{}", dirty.join("\n"));
     }
 }

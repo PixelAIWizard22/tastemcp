@@ -50,19 +50,26 @@ Versus the prose-only loop: 300 lines loaded, an invented `cubic-bezier(0.4, 0, 
 ## The tools
 
 - **`audit_animations(code, path?, strict?)`** — the rule engine. Deterministic findings,
-  each with severity, line, excerpt, reason and fix: `TM001 no-ease-in`, `TM006 no-scale-zero`,
-  `TM018 compositor-only-properties`, `TM025 reduced-motion-required`, `TM034 uniform-stagger`,
-  `TM059 rn-no-panresponder`, `TM071 swift-withanimation-same-frame`, … — 72 rules across web,
-  choreography, mobile-web, layout-shift, worst-case data, React Native/Expo and SwiftUI.
-  Sanctioned exceptions are encoded too: `clip-path` ("the sanctioned fourth"), accordion `height`,
-  modals exempt from the trigger-origin rule, Sonner's 400ms `ease` toast, hold-to-confirm's
-  deliberate 2s `linear` fill. (`audit_report` returns the same as machine-readable JSON.)
+  each with severity, line, excerpt, reason and fix: **85 rules** — `TM001–TM072` (core
+  corpus: easing, physicality, choreography, mobile-web, layout-shift, worst-case data,
+  RN/Expo, SwiftUI) and `GS001–GS013` (GSAP lifecycle: orphan tweens, unregistered plugins,
+  shipped dev tooling, eased scrubs, per-item triggers…). Sanctioned exceptions are encoded:
+  `clip-path` ("the sanctioned fourth"), accordion `height`, modals exempt from the
+  trigger-origin rule, Sonner's 400ms `ease` toast, hold-to-confirm's 2s `linear` fill.
+  Deliberate violations waive with `<RULE>-ok — reason` on the line or 8 lines above.
+  (`audit_report` returns the same as machine-readable JSON.)
 - **`get_tokens(category?, element?, name?)`** — canonical values and per-element budgets
   ("how fast may a toast be?").
 - **`emit_tokens(format, names?)`** — `css` · `tailwind` · `motion` · `react-native` · `swiftui`.
 - **`route(intent)` / `list_skills` / `get_skill(name, section?, doc?)` / `search_skills(query)`**
   — just-in-time knowledge. `get_skill("animate", "Easing and duration")` returns the easing
-  table, not the whole skill.
+  table, not the whole skill. Five **packs** extend the corpus — `gsap`, `gate` (tool decision
+  gate), `svg-lottie`, `design` (anti-slop), `agent-craft` — clean-room distillations of vetted
+  third-party corpora (see ATTRIBUTION.md).
+- **`scan_content(content)`** — the infection scanner, also at `tastemcp scan <path>`: prompt
+  injection, role escapes, concealment, compliance/emotional pressure, exfiltration recipes,
+  hidden-comment directives, zero-width steganography, opaque payloads. Every third-party
+  corpus passes it before merging; the embedded corpus is held clean by CI.
 
 Prompts mirror the skill names (`animate`, `animate-expo`, `review-animations`,
 `improve-animations`, `find-animation-opportunities`, `remove-animations`, `choreograph`,
