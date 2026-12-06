@@ -1,0 +1,23 @@
+[film]
+style = "volt"
+fps = 24
+width = 1280
+height = 720
+out = "demo/tastemcp-promo.mp4"
+
+[[shot]]
+kind = "title"
+text = "Design taste, computable."
+subtitle = "tastemcp — motion that survives review"
+secs = 3.6
+
+[[shot]]
+kind = "kinetic"
+text = "Never scale(0) Never ease-in on UI 85 rules zero slop"
+secs = 3.4
+
+[[shot]]
+kind = "outro"
+text = "audit before you ship"
+subtitle = "tastemcp film · code-made films"
+secs = 3.0

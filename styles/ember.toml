@@ -1,0 +1,22 @@
+name = "ember"
+description = "Warm dark: charcoal ground, amber foil, deep vignette. Credits-roll mood."
+
+[palette]
+bg_top = "#120e0c"
+bg_bottom = "#1c1512"
+accent = "#f5a623"
+accent2 = "#c46a2a"
+text = "#f7ede0"
+muted = "#a08668"
+
+[texture]
+grain = 0.08
+scanlines = 0.0
+vignette = 0.5
+grid = 0.0
+
+[motion]
+enter = "rise"
+stagger = 0.04
+ease = "ease-out"
+exit_ratio = 0.65

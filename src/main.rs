@@ -4,6 +4,8 @@ use std::path::PathBuf;
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        // `tastemcp film …` — the code-made film engine
+        Some("film") => tastemcp::film::cli(&args[1..]),
         // `tastemcp scan <path…>` — run the infection scanner over files or folders.
         Some("scan") => {
             let paths: Vec<PathBuf> = args[1..]

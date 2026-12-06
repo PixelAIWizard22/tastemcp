@@ -47,6 +47,39 @@ Register with your MCP client, e.g. Claude Code / OpenCode / Cursor:
 Versus the prose-only loop: 300 lines loaded, an invented `cubic-bezier(0.4, 0, 0.2, 1)`, a
 `width` transition, and nobody notices.
 
+## `tastemcp film` — code-made films
+
+A film engine in the same binary, inspired by lemo-opuscar's approach and
+rebuilt clean-room (zero CC BY-NC content — see ATTRIBUTION.md). It wins on
+ergonomics where the reference hurts:
+
+| | lemo-opuscar | `tastemcp film` |
+| --- | --- | ---|
+| Styles | 99 hand-written prompt essays | **data**: palette × texture × motion grammar, composable (`base = "volt"` + overrides) |
+| Project | a folder per film | **one `film.toml`** |
+| Install | plugin + `~/lemo-opuscar` download + Python/Node deps | **the one binary you already have** |
+| Output | agent writes a whole render pipeline | frames in pure Rust → H.264 via ffmpeg, **animated-GIF fallback when ffmpeg is absent** |
+
+```sh
+tastemcp film init          # scaffold film.toml
+tastemcp film styles        # volt · graphite · ivory · blueprint · riso · bauhaus · terminal · ember
+tastemcp film render        # → film.mp4 (or film.gif + frames)
+```
+
+```toml
+[film]
+style = "ivory"          # any builtin, or a .toml that composes one
+[[shot]]
+kind = "title"           # title | kinetic | outro
+text = "Your title"
+subtitle = "a small line beneath"
+```
+
+The motion dogfoods the token service: enter curves come from `get_tokens`
+(canonical béziers, solved per frame in Rust) and exits run the reconciled
+`exit_ratio`. Shot grammar: title (staggered letter rise + drawn rule), kinetic
+(word-wave), outro. A working demo: `demo/film.toml` → `demo/tastemcp-promo.gif`.
+
 ## The tools
 
 - **`audit_animations(code, path?, strict?)`** — the rule engine. Deterministic findings,

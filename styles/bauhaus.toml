@@ -1,0 +1,22 @@
+name = "bauhaus"
+description = "Hard primaries on off-white: red/blue/yellow geometry, no decoration."
+
+[palette]
+bg_top = "#f0eee7"
+bg_bottom = "#e7e4da"
+accent = "#d92b2b"
+accent2 = "#1f4fd8"
+text = "#171613"
+muted = "#6f6c63"
+
+[texture]
+grain = 0.04
+scanlines = 0.0
+vignette = 0.15
+grid = 0.0
+
+[motion]
+enter = "pop"
+stagger = 0.04
+ease = "ease-in-out"
+exit_ratio = 0.6

@@ -1,0 +1,22 @@
+name = "graphite"
+description = "Near-black minimalism: white type, one hairline of warmth, film grain."
+
+[palette]
+bg_top = "#0c0c0d"
+bg_bottom = "#161617"
+accent = "#d8d2c4"
+accent2 = "#8a8578"
+text = "#f4f2ee"
+muted = "#7c7a74"
+
+[texture]
+grain = 0.09
+scanlines = 0.0
+vignette = 0.45
+grid = 0.0
+
+[motion]
+enter = "rise"
+stagger = 0.025
+ease = "ease-out"
+exit_ratio = 0.65

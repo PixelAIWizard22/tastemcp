@@ -1,0 +1,22 @@
+name = "riso"
+description = "Risograph misregistration: cream stock, fluorescent orange + blue, coarse grain."
+
+[palette]
+bg_top = "#f2ecdf"
+bg_bottom = "#efe7d5"
+accent = "#ff5c39"
+accent2 = "#3d55c8"
+text = "#22201c"
+muted = "#7d766a"
+
+[texture]
+grain = 0.14
+scanlines = 0.0
+vignette = 0.12
+grid = 0.0
+
+[motion]
+enter = "pop"
+stagger = 0.05
+ease = "ease-out"
+exit_ratio = 0.55

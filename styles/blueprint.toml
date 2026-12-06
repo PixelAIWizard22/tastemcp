@@ -1,0 +1,22 @@
+name = "blueprint"
+description = "Deep prussian ground, engineering grid, chalk-white type, drawn rules."
+
+[palette]
+bg_top = "#0b2340"
+bg_bottom = "#0e2c50"
+accent = "#7fb2e5"
+accent2 = "#e8f1fb"
+text = "#f2f7fd"
+muted = "#9db9d8"
+
+[texture]
+grain = 0.03
+scanlines = 0.0
+vignette = 0.3
+grid = 0.16
+
+[motion]
+enter = "wipe"
+stagger = 0.02
+ease = "ease-in-out"
+exit_ratio = 0.6

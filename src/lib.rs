@@ -7,6 +7,7 @@
 //!
 //! [`server`] exposes all of it over MCP (tools + prompts + resources).
 
+pub mod film;
 pub mod knowledge;
 pub mod rules;
 pub mod safety;

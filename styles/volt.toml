@@ -1,0 +1,22 @@
+name = "volt"
+description = "Dark electric: near-black ground, cyan/magenta foil, scanline phosphor."
+
+[palette]
+bg_top = "#05060a"
+bg_bottom = "#0b0f1e"
+accent = "#00f0ff"
+accent2 = "#ff2fd0"
+text = "#eaf6ff"
+muted = "#8aa0b8"
+
+[texture]
+grain = 0.05
+scanlines = 0.09
+vignette = 0.38
+grid = 0.0
+
+[motion]
+enter = "rise"
+stagger = 0.03
+ease = "ease-out"
+exit_ratio = 0.65

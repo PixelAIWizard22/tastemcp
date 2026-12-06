@@ -1,0 +1,22 @@
+name = "ivory"
+description = "Light luxury: warm paper, sage-gold foil, diamond rules. Didot mood."
+
+[palette]
+bg_top = "#f7f3ea"
+bg_bottom = "#ece5d6"
+accent = "#9a8f5f"
+accent2 = "#b9ae7e"
+text = "#2a2418"
+muted = "#857b63"
+
+[texture]
+grain = 0.06
+scanlines = 0.0
+vignette = 0.18
+grid = 0.0
+
+[motion]
+enter = "rise"
+stagger = 0.035
+ease = "ease-out"
+exit_ratio = 0.7
