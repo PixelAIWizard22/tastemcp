@@ -5,7 +5,7 @@
   "bin": { "tastemcp": "bin/tastemcp.js" },
   "files": ["bin/tastemcp.js", "README.md"],
   "license": "MIT",
-  "repository": "github:julian/tastemcp",
+  "repository": "github:PixelAIWizard22/tastemcp",
   "keywords": ["mcp", "animation", "lint", "design", "ai"],
   "engines": { "node": ">=18" }
 }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # tastemcp installer — one line, zero dependencies (no Rust/Node/Python/brew).
 #
-#   curl -fsSL https://raw.githubusercontent.com/julian/tastemcp/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/PixelAIWizard22/tastemcp/main/install.sh | sh
 #
 # Downloads the static binary for your platform from GitHub Releases into
 # ~/.local/bin (override with PREFIX=/usr/local/bin). Then:  tastemcp mcp-install opencode

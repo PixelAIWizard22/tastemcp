@@ -24,7 +24,7 @@ Linux musl static, Windows) — the only shared libraries it needs are the
 system's own:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/julian/tastemcp/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PixelAIWizard22/tastemcp/main/install.sh | sh
 # npx alternative for the Node crowd (installs the same binary):
 #   npx tastemcp --help
 ```
