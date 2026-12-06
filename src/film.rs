@@ -979,13 +979,20 @@ pub fn counter_value(from: i64, to: i64, p: f64) -> i64 {
 // ------------------------------------------------------------- output ----
 
 fn find_ffmpeg() -> Option<String> {
-    for p in [
-        "/opt/homebrew/bin/ffmpeg",
-        "/usr/local/bin/ffmpeg",
-        "/usr/bin/ffmpeg",
-        "ffmpeg",
-    ] {
-        if std::process::Command::new(p)
+    let mut candidates: Vec<String> = vec![
+        "/opt/homebrew/bin/ffmpeg".into(),
+        "/usr/local/bin/ffmpeg".into(),
+        "/usr/bin/ffmpeg".into(),
+        "ffmpeg".into(),
+    ];
+    if let Ok(p) = std::env::var("TASTEMCP_FFMPEG") {
+        candidates.insert(0, p);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.insert(1, format!("{}/bin/ffmpeg", std::path::Path::new(&home).display()));
+    }
+    for p in candidates {
+        if std::process::Command::new(&p)
             .arg("-version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -993,7 +1000,7 @@ fn find_ffmpeg() -> Option<String> {
             .map(|s| s.success())
             .unwrap_or(false)
         {
-            return Some(p.to_string());
+            return Some(p);
         }
     }
     None
