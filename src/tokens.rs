@@ -5,6 +5,7 @@
 //! (`get_tokens`) or generates a code layer (`emit_tokens`) instead of
 //! recalling numbers. Invented values are exactly what the rule engine flags.
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------- data ----
@@ -477,10 +478,155 @@ pub fn query(category: Option<&str>, element: Option<&str>, name: Option<&str>) 
         items.extend(GSAP.iter().filter(|c| matches(c.name, name)).map(|c| cjson(c, "gsap")));
     }
 
+    // project tokens (tastemcp.toml) ride along with tier "project"
+    let proj = project();
+    for e in proj.easings.iter().filter(|e| matches(e.name.as_str(), name) || want("easing")) {
+        if want("easing") {
+            items.push(json!({
+                "name": e.name, "category": "easing", "value": e.css, "tier": "project",
+                "intent": e.intent, "source": proj.source,
+            }));
+        }
+    }
+    for d in proj.durations.iter().filter(|d| want("duration")) {
+        if matches(d.name.as_str(), name) || name.is_none() {
+            items.push(json!({
+                "name": d.name, "category": "duration", "value": format!("{}ms", d.ms),
+                "ms": d.ms, "tier": "project", "intent": d.intent, "source": proj.source,
+            }));
+        }
+    }
+
     json!({
         "items": items,
-        "usage": "Values are canonical — use them verbatim or via `emit_tokens`. Never invent cubic-beziers or durations (rule TM003/TM004).",
+        "usage": "Values are canonical — use them verbatim or via `emit_tokens`. Never invent cubic-beziers or durations (rule TM003/TM004). Project tokens (tastemcp.toml) extend, never fork.",
     })
+}
+
+// ------------------------------------------------- project overrides ----
+// "Extend the codebase's tokens, don't fork them" — a project declares its own
+// curves/durations in `tastemcp.toml` and everything downstream (query, emit,
+// and the rule engine's canonical-curve whitelist) honours them.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+#[derive(Debug, Deserialize, Default)]
+struct ProjectFile {
+    #[serde(default)]
+    easings: HashMap<String, ProjectEasing>,
+    #[serde(default)]
+    durations: HashMap<String, ProjectDuration>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectEasing {
+    css: String,
+    #[serde(default)]
+    intent: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectDuration {
+    ms: u16,
+    #[serde(default)]
+    intent: Option<String>,
+}
+
+pub struct ProjEase {
+    pub name: String,
+    pub css: String,
+    pub bezier: Option<[f64; 4]>,
+    pub intent: String,
+}
+
+pub struct ProjDur {
+    pub name: String,
+    pub ms: u16,
+    pub intent: String,
+}
+
+pub struct ProjectTokens {
+    pub source: String,
+    pub easings: Vec<ProjEase>,
+    pub durations: Vec<ProjDur>,
+}
+
+/// Parse `cubic-bezier(a, b, c, d)` into control points.
+pub fn parse_bezier(css: &str) -> Option<[f64; 4]> {
+    let start = css.find("cubic-bezier(")? + "cubic-bezier(".len();
+    let end = css[start..].find(')')? + start;
+    let vals: Option<Vec<f64>> = css[start..end]
+        .split(',')
+        .map(|p| p.trim().parse::<f64>().ok())
+        .collect();
+    let vals = vals?;
+    if vals.len() == 4 {
+        Some([vals[0], vals[1], vals[2], vals[3]])
+    } else {
+        None
+    }
+}
+
+/// Pure parse (testable). Unknown easing forms (keyword, linear) are kept with
+/// no bezier and simply never whitelisted as curves.
+pub fn parse_project(source: &str, text: &str) -> Result<ProjectTokens, String> {
+    let f: ProjectFile =
+        toml::from_str(text).map_err(|e| format!("tastemcp.toml parse error: {e}"))?;
+    let mut easings: Vec<ProjEase> = f
+        .easings
+        .into_iter()
+        .map(|(name, e)| ProjEase {
+            bezier: parse_bezier(&e.css),
+            css: e.css,
+            intent: e.intent.unwrap_or_else(|| "project token (extend, don't fork)".into()),
+            name,
+        })
+        .collect();
+    easings.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut durations: Vec<ProjDur> = f
+        .durations
+        .into_iter()
+        .map(|(name, d)| ProjDur {
+            name,
+            ms: d.ms,
+            intent: d.intent.unwrap_or_else(|| "project token".into()),
+        })
+        .collect();
+    durations.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(ProjectTokens {
+        source: source.to_string(),
+        easings,
+        durations,
+    })
+}
+
+static PROJECT: OnceLock<ProjectTokens> = OnceLock::new();
+
+/// Resolved project tokens: `$TASTEMCP_TOKENS` file if set, else `./tastemcp.toml`
+/// if present, else empty. Loaded once per process.
+pub fn project() -> &'static ProjectTokens {
+    PROJECT.get_or_init(|| {
+        let path = std::env::var("TASTEMCP_TOKENS")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("tastemcp.toml"));
+        match std::fs::read_to_string(&path) {
+            Ok(text) => parse_project(&path.display().to_string(), &text)
+                .unwrap_or_else(|e| ProjectTokens { source: format!("(invalid: {e})"), easings: vec![], durations: vec![] }),
+            Err(_) => ProjectTokens { source: "(none)".into(), easings: vec![], durations: vec![] },
+        }
+    })
+}
+
+impl ProjectTokens {
+    pub fn bezier_allowed(&self, vals: &[f64]) -> bool {
+        self.easings.iter().any(|e| {
+            e.bezier
+                .map(|b| vals.len() >= 4 && (0..4).all(|i| (vals[i] - b[i]).abs() < 0.001))
+                .unwrap_or(false)
+        })
+    }
 }
 
 // ------------------------------------------------------------- emitters ----
@@ -678,6 +824,16 @@ mod tests {
         assert_eq!(v["items"][0]["name"], "power3.out");
         let p = query(Some("perf"), None, Some("exit-ratio"));
         assert!(p["items"][0]["value"].as_str().unwrap().contains("60–70%"));
+    }
+
+    #[test]
+    fn project_tokens_extend_not_fork() {
+        let text = "[easings.brand-out]\ncss = \"cubic-bezier(0.22, 1, 0.36, 1)\"\nintent = \"our entrance\"\n[durations.brand-ui]\nms = 220\n";
+        let p = parse_project("tastemcp.toml", text).unwrap();
+        assert_eq!(p.easings.len(), 1);
+        assert!(p.bezier_allowed(&[0.22, 1.0, 0.36, 1.0]));
+        assert!(!p.bezier_allowed(&[0.9, 0.0, 0.5, 1.0]));
+        assert_eq!(p.durations[0].ms, 220);
     }
 
     #[test]

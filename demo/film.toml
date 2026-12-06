@@ -9,15 +9,29 @@ out = "demo/tastemcp-promo.mp4"
 kind = "title"
 text = "Design taste, computable."
 subtitle = "tastemcp — motion that survives review"
-secs = 3.6
-
-[[shot]]
-kind = "kinetic"
-text = "Never scale(0) Never ease-in on UI 85 rules zero slop"
 secs = 3.4
 
 [[shot]]
-kind = "outro"
-text = "audit before you ship"
-subtitle = "tastemcp film · code-made films"
+kind = "kinetic"
+text = "Never scale(0) Never ease-in on UI zero slop"
+secs = 3.2
+
+[[shot]]
+kind = "counter"
+text = "deterministic rules in the gate"
+from = 0
+to = 85
 secs = 3.0
+
+[[shot]]
+kind = "draw"
+mark = "diamond"
+text = "audit before you ship"
+subtitle = "TM001 — never ease-in on UI"
+secs = 3.2
+
+[[shot]]
+kind = "outro"
+text = "tastemcp film"
+subtitle = "code-made films · one binary · one toml"
+secs = 2.8

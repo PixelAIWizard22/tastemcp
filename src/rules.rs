@@ -329,9 +329,10 @@ const CANONICAL_BEZIERS: &[[f64; 4]] = &[
 ];
 
 fn canonical_curve(vals: &[f64]) -> bool {
-    CANONICAL_BEZIERS
-        .iter()
-        .any(|c| vals.len() >= 4 && (0..4).all(|i| (vals[i] - c[i]).abs() < 0.001))
+    CANONICAL_BEZIERS.iter().any(|c| {
+        vals.len() >= 4
+            && (0..4).all(|i| (vals[i] - c[i]).abs() < 0.001)
+    }) || crate::tokens::project().bezier_allowed(vals)
 }
 
 /// Documented exceptions to the 300ms UI ceiling.

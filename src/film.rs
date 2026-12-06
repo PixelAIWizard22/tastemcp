@@ -193,11 +193,19 @@ struct FilmMeta {
 
 #[derive(Debug, Deserialize)]
 struct ShotFile {
-    /// title | kinetic | outro
+    /// title | kinetic | outro | counter | draw
     kind: String,
     text: String,
     subtitle: Option<String>,
     secs: Option<f64>,
+    /// counter: start value (default 0)
+    from: Option<i64>,
+    /// counter: end value
+    to: Option<i64>,
+    /// counter: appended to the number (e.g. "%", "k")
+    suffix: Option<String>,
+    /// draw: diamond | ring | star | chevron | rule
+    mark: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -205,6 +213,10 @@ pub enum ShotKind {
     Title,
     Kinetic,
     Outro,
+    /// number ticker — counts `from` → `to` (the pack's optimistic-counter pattern)
+    Counter,
+    /// stroke-draw a mark (the svg pack's draw-on math), then the text
+    Draw,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +224,14 @@ pub struct Shot {
     pub kind: ShotKind,
     pub text: String,
     pub subtitle: Option<String>,
+    /// counter: start value
+    pub from: i64,
+    /// counter: end value
+    pub to: i64,
+    /// counter: appended to the number
+    pub suffix: String,
+    /// draw: diamond | ring | star | chevron | rule
+    pub mark: String,
     pub start: f64,
     pub end: f64,
 }
@@ -242,10 +262,17 @@ impl Film {
                 "title" => ShotKind::Title,
                 "kinetic" => ShotKind::Kinetic,
                 "outro" => ShotKind::Outro,
-                other => return Err(format!("unknown shot kind '{other}' (title | kinetic | outro)")),
+                "counter" => ShotKind::Counter,
+                "draw" => ShotKind::Draw,
+                other => {
+                    return Err(format!(
+                        "unknown shot kind '{other}' (title | kinetic | outro | counter | draw)"
+                    ))
+                }
             };
             let default_secs = match kind {
-                ShotKind::Kinetic => 3.2,
+                ShotKind::Kinetic | ShotKind::Draw => 3.2,
+                ShotKind::Counter => 3.0,
                 _ => 3.5,
             };
             let secs = s.secs.unwrap_or(default_secs).max(1.0);
@@ -253,6 +280,10 @@ impl Film {
                 kind,
                 text: s.text.clone(),
                 subtitle: s.subtitle.clone(),
+                from: s.from.unwrap_or(0),
+                to: s.to.unwrap_or(100),
+                suffix: s.suffix.clone().unwrap_or_default(),
+                mark: s.mark.clone().unwrap_or_else(|| "diamond".into()),
                 start: t,
                 end: t + secs,
             });
@@ -722,6 +753,82 @@ pub fn render_frame(film: &Film, fonts: &Fonts, t: f64) -> Pixmap {
                 }
             }
         }
+        ShotKind::Counter => {
+            // optimistic counter: eased count-up over the first 60%, then hold
+            let count_dur = (shot.end - shot.start) * 0.6;
+            let p = ease((local / count_dur.max(1e-6)).clamp(0.0, 1.0));
+            let num = counter_value(shot.from, shot.to, p).to_string();
+            let label = format!("{}{}", num, shot.suffix);
+            let size = 180.0 * scale * (1.4 / (1.0 + label.chars().count() as f32 * 0.05));
+            let baseline = h as f32 * 0.52;
+            let alpha = (ease((local / enter_dur).clamp(0.0, 1.0)) * (1.0 - p_out)) as f32;
+            draw_string(
+                &mut px,
+                &fonts.bold,
+                &label,
+                baseline,
+                size,
+                2.0 * scale,
+                text_c,
+                alpha.clamp(0.0, 1.0),
+                cx,
+            );
+            if !shot.text.is_empty() {
+                let a = (ease(((local - enter_dur * 0.5) / enter_dur).clamp(0.0, 1.0)) * (1.0 - p_out))
+                    as f32;
+                draw_string(
+                    &mut px,
+                    &fonts.reg,
+                    &shot.text,
+                    baseline + 86.0 * scale,
+                    32.0 * scale,
+                    8.0 * scale,
+                    muted_c,
+                    a.clamp(0.0, 1.0),
+                    cx,
+                );
+            }
+        }
+        ShotKind::Draw => {
+            // stroke-draw the mark first (draw phase), text lands after —
+            // the choreography rule: the accent lands as the draw completes.
+            let (pts, closed) = mark_points(&shot.mark, cx, h as f32 * 0.42, (h as f32 * 0.14).min(120.0 * scale).max(28.0));
+            let draw_dur = ((shot.end - shot.start) * 0.45).min(0.9).max(0.3);
+            let draw_ease = ease_fn("ease-in-out"); // on-screen movement token
+            let dp = draw_ease((local / draw_dur).clamp(0.0, 1.0));
+            stroke_progressive(&mut px, &pts, closed, dp * (1.0 - p_out), accent_c, 5.0 * scale.max(1.2));
+
+            let text_p = ease(((local - draw_dur * 1.2) / enter_dur).clamp(0.0, 1.0));
+            if !shot.text.is_empty() {
+                let size = 56.0 * scale;
+                draw_string(
+                    &mut px,
+                    &fonts.bold,
+                    &shot.text,
+                    h as f32 * 0.72,
+                    size,
+                    1.5 * scale,
+                    text_c,
+                    (text_p as f32 * (1.0 - p_out as f32)).clamp(0.0, 1.0),
+                    cx,
+                );
+            }
+            if let Some(sub) = &shot.subtitle {
+                let a = (ease(((local - draw_dur * 1.5) / enter_dur).clamp(0.0, 1.0)) * (1.0 - p_out))
+                    as f32;
+                draw_string(
+                    &mut px,
+                    &fonts.reg,
+                    sub,
+                    h as f32 * 0.72 + 52.0 * scale,
+                    28.0 * scale,
+                    7.0 * scale,
+                    muted_c,
+                    a.clamp(0.0, 1.0),
+                    cx,
+                );
+            }
+        }
     }
 
     // --- texture pass: vignette, scanlines, grain
@@ -776,6 +883,97 @@ pub fn render_frame(film: &Film, fonts: &Fonts, t: f64) -> Pixmap {
     let _ = FillRule::Winding;
     let _ = PathBuilder::new();
     px
+}
+
+/// Marks for `kind = "draw"` — unit outlines, stroke-drawn with the
+/// svg pack's draw-on math (progress = drawn arc length).
+fn mark_points(mark: &str, cx: f32, cy: f32, r: f32) -> (Vec<(f32, f32)>, bool) {
+    match mark {
+        "ring" => {
+            let mut pts = Vec::new();
+            for i in 0..=64 {
+                let a = (i as f32 / 64.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                pts.push((cx + r * a.cos(), cy + r * a.sin()));
+            }
+            (pts, false) // full loop already closed by its own points
+        }
+        "star" => {
+            let mut pts = Vec::new();
+            for i in 0..10 {
+                let a = (i as f32 / 10.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let rr = if i % 2 == 0 { r } else { r * 0.45 };
+                pts.push((cx + rr * a.cos(), cy + rr * a.sin()));
+            }
+            (pts, true)
+        }
+        "chevron" => (vec![(cx - r, cy - r * 0.5), (cx, cy + r * 0.5), (cx + r, cy - r * 0.5)], false),
+        "rule" => (vec![(cx - r * 1.4, cy), (cx + r * 1.4, cy)], false),
+        // diamond (default)
+        _ => (vec![(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], true),
+    }
+}
+
+/// Stroke `progress` (0..1) of the polyline by arc length.
+fn stroke_progressive(
+    px: &mut Pixmap,
+    pts: &[(f32, f32)],
+    closed: bool,
+    progress: f64,
+    color: &str,
+    width: f32,
+) {
+    let mut segs: Vec<((f32, f32), (f32, f32))> = Vec::new();
+    for i in 0..pts.len().saturating_sub(1) {
+        segs.push((pts[i], pts[i + 1]));
+    }
+    if closed && pts.len() > 2 {
+        segs.push((*pts.last().unwrap(), pts[0]));
+    }
+    let total: f64 = segs
+        .iter()
+        .map(|(a, b)| (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()) as f64)
+        .sum();
+    let target = total * progress.clamp(0.0, 1.0);
+    let mut pb = PathBuilder::new();
+    let mut walked = 0.0;
+    let mut started = false;
+    for (a, b) in segs {
+        let len = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()) as f64;
+        if walked + len <= target {
+            if !started {
+                pb.move_to(a.0, a.1);
+                started = true;
+            }
+            pb.line_to(b.0, b.1);
+            walked += len;
+        } else {
+            let remain = (target - walked).max(0.0);
+            if len > 0.0 && remain > 0.0 && started {
+                let f = (remain / len) as f32;
+                pb.line_to(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+            }
+            break;
+        }
+    }
+    if !started {
+        return;
+    }
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(parse_color(color, 0.95));
+        paint.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width,
+            ..Default::default()
+        };
+        px.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+/// The number ticker: eased interpolation from → to.
+pub fn counter_value(from: i64, to: i64, p: f64) -> i64 {
+    let v = from as f64 + (to - from) as f64 * p.clamp(0.0, 1.0);
+    v.round() as i64
 }
 
 // ------------------------------------------------------------- output ----
@@ -918,6 +1116,38 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 println!("  {name:<10} {}", s.description);
             }
             println!("\nmotion grammar: enter = rise | pop | wipe · ease = token name · stagger · exit_ratio");
+            Ok(())
+        }
+        Some("style") if args.get(1).map(String::as_str) == Some("new") => {
+            let name = args.get(2).cloned().unwrap_or_else(|| "my-style".into());
+            let mut base = "graphite".to_string();
+            let mut i = 3;
+            while i < args.len() {
+                if args[i] == "--from" {
+                    if let Some(b) = args.get(i + 1) {
+                        base = b.clone();
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            Style::load(&base).map_err(anyhow::Error::msg)?;
+            let dir = PathBuf::from("styles");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{name}.toml"));
+            if path.exists() {
+                anyhow::bail!("{} already exists", path.display());
+            }
+            std::fs::write(
+                &path,
+                format!(
+                    "base = \"{base}\"
+name = \"{name}\"
+description = \"composed from {base}\"\n\n# override any subset — everything else inherits from \"{base}\":\n# [palette]  bg_top bg_bottom accent accent2 text muted\n# [texture]  grain scanlines vignette grid\n# [motion]   enter = rise | pop | wipe · stagger · ease = token name · exit_ratio\n\n[motion]\n"
+                ),
+            )?;
+            println!("wrote {} — use it with `style = \"{}\"` in film.toml", path.display(), path.display());
             Ok(())
         }
         Some("style") => {
@@ -1063,6 +1293,40 @@ mod tests {
         let toml_text = "[film]\nstyle = \"graphite\"\n[[shot]]\nkind = \"title\"\ntext = \"a\"\nsecs = 2\n[[shot]]\nkind = \"outro\"\ntext = \"b\"\nsecs = 3\n";
         let f: FilmFile = toml::from_str(toml_text).unwrap();
         assert_eq!(f.shot.len(), 2);
+    }
+
+    #[test]
+    fn counter_interpolates_with_ease_domain() {
+        assert_eq!(counter_value(0, 100, 0.0), 0);
+        assert_eq!(counter_value(0, 100, 1.0), 100);
+        assert_eq!(counter_value(20, 30, 0.5), 25);
+    }
+
+    #[test]
+    fn marks_have_geometry() {
+        let (d, closed) = mark_points("diamond", 0.0, 0.0, 10.0);
+        assert_eq!(d.len(), 4);
+        assert!(closed);
+        let (r, closed) = mark_points("ring", 0.0, 0.0, 10.0);
+        assert!(r.len() > 32);
+        assert!(!closed);
+        let (s, _) = mark_points("star", 0.0, 0.0, 10.0);
+        assert_eq!(s.len(), 10);
+    }
+
+    #[test]
+    fn draws_and_counters_render() {
+        let fonts = load_fonts().expect("font available in CI/dev");
+        let toml_text = "[film]\nstyle = \"volt\"\nwidth = 320\nheight = 180\n[[shot]]\nkind = \"counter\"\ntext = \"rules\"\nfrom = 0\nto = 85\nsecs = 2\n[[shot]]\nkind = \"draw\"\nmark = \"star\"\ntext = \"hi\"\nsecs = 2\n";
+        let dir = std::env::temp_dir().join("tastemcp-film-test2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.toml");
+        std::fs::write(&p, toml_text).unwrap();
+        let film = Film::load(p.to_str().unwrap()).unwrap();
+        let a = render_frame(&film, &fonts, 0.7);   // mid counter
+        let b = render_frame(&film, &fonts, 2.7);   // mid draw
+        assert!(a.encode_png().unwrap().len() > 800);
+        assert!(b.encode_png().unwrap().len() > 800);
     }
 
     #[test]
