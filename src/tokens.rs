@@ -312,7 +312,9 @@ pub fn query(category: Option<&str>, element: Option<&str>, name: Option<&str>) 
                 "easing": ease.map(|e| json!({ "name": e.name, "value": e.css, "intent": e.intent })),
                 "duration_ms": b.map(|b| b.default_ms),
             },
-            "hidden_state": SCALES.iter().find(|s| s.name.starts_with(&format!("{}-", el.split(' ').next().unwrap_or(el))))
+            "hidden_state": SCALES.iter()
+                .find(|s| s.name.starts_with(&format!("{}-", el.split(' ').next().unwrap_or(el))))
+                .or_else(|| SCALES.iter().find(|s| s.intent.contains(el)))
                 .map(|s| json!({ "name": s.name, "value": s.value })),
             "hard_rules": [
                 "transform/opacity only (clip-path is the sanctioned fourth; height only for accordions; RN width only on absolutely-positioned childless elements)",
@@ -585,6 +587,12 @@ mod tests {
         // the Sonner exception: 400ms `ease`
         assert_eq!(v["budget"]["max_ms"], 400);
         assert_eq!(v["recommended"]["duration_ms"], 400);
+    }
+
+    #[test]
+    fn hidden_state_falls_back_to_element_intent() {
+        let v = query(None, Some("dropdown"), None);
+        assert!(v["hidden_state"].is_object(), "dropdown should resolve a hidden state");
     }
 
     #[test]

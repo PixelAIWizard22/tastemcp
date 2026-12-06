@@ -456,11 +456,16 @@ pub fn route(intent: &str) -> Vec<RouteHit> {
         .iter()
         .zip(corpus.iter())
         .map(|(s, hay)| {
+            // crude stemming so "animation" matches "animate": compare 5-char stems
+            let stem = |w: &str| -> String { w.chars().take(5).collect() };
             let mut score = 0.0;
             let mut matched = Vec::new();
+            let name = s.name.replace('-', " ");
             for w in &words {
-                let name_hit = s.name.replace('-', " ").contains(w.as_str());
-                let in_hay = hay.iter().any(|h| h == w || (h.len() > 4 && h.starts_with(w.as_str())));
+                let name_hit = name.contains(w.as_str()) || stem(&name).starts_with(&stem(w));
+                let in_hay = hay.iter().any(|h| {
+                    h == w || (h.len() > 3 && w.len() > 3 && stem(h) == stem(w))
+                });
                 if name_hit {
                     score += 3.0;
                     matched.push(w.clone());
@@ -520,5 +525,15 @@ mod tests {
         let hits = route("animate a modal entrance transition");
         assert!(!hits.is_empty());
         assert!(hits.iter().any(|h| h.name == "animate"));
+    }
+
+    #[test]
+    fn routing_stems_animation_to_animate() {
+        let hits = route("make a dropdown appear with a nice animation");
+        assert!(
+            hits.iter().take(3).any(|h| h.name == "animate"),
+            "expected `animate` in top 3, got {:?}",
+            hits.iter().map(|h| h.name).collect::<Vec<_>>()
+        );
     }
 }
