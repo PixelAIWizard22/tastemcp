@@ -1013,6 +1013,91 @@ fn find_ffmpeg() -> Option<String> {
     None
 }
 
+/// What this ffmpeg build can actually encode (probed from `-encoders`).
+/// Capability detection, so the ladder never asks for an encoder that isn't
+/// there — the wrap-don't-rebuild philosophy applied to error handling.
+pub struct EncoderSet {
+    pub path: String,
+    pub encoders: Vec<String>,
+}
+
+pub fn probe_encoders(ff: &str) -> Option<EncoderSet> {
+    let out = std::process::Command::new(ff)
+        .arg("-encoders")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut encoders = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let flags = it.next().unwrap_or("");
+        if !flags.starts_with('V') {
+            continue;
+        }
+        if let Some(name) = it.next() {
+            encoders.push(name.to_string());
+        }
+    }
+    Some(EncoderSet {
+        path: ff.to_string(),
+        encoders,
+    })
+}
+
+/// The recovery ladder: best quality first, each rung widely available.
+/// Automatic recovery — a failing rung falls to the next, and the last
+/// resort is the pure-Rust GIF (no encoder at all).
+pub const LADDER: &[(&str, &[&str])] = &[
+    ("libx264", &["-c:v", "libx264", "-crf", "17", "-preset", "medium"]),
+    ("h264_videotoolbox", &["-c:v", "h264_videotoolbox", "-b:v", "6M"]),
+    ("mpeg4", &["-c:v", "mpeg4", "-q:v", "3"]),
+];
+
+/// Map ffmpeg's cryptic stderr to actual fixes — the "error interpreter"
+/// idea as a small high-hit-rate table rather than a product. Deterministic.
+pub fn interpret_ffmpeg_error(stderr: &str) -> Vec<String> {
+    let s = stderr.to_ascii_lowercase();
+    let mut hints: Vec<String> = Vec::new();
+    let mut push = |h: &str| {
+        let h = h.to_string();
+        if !hints.contains(&h) {
+            hints.push(h);
+        }
+    };
+    if s.contains("unknown encoder") {
+        push("this ffmpeg build lacks that encoder (libx264 needs a GPL build) — the engine falls to the next rung automatically");
+    }
+    if s.contains("no such filter") {
+        push("filter names differ between ffmpeg majors — check `ffmpeg -version`");
+    }
+    if s.contains("height not divisible") || s.contains("width not divisible") {
+        push("yuv420p needs even dimensions — this engine rounds to even; a custom filter chain may not");
+    }
+    if s.contains("invalid argument") || s.contains("invalid data found") {
+        push("often a pixel-format or codec mismatch — this pipeline pins -pix_fmt yuv420p for compatibility");
+    }
+    if s.contains("moov atom") {
+        push("the input is a truncated/incomplete file (streamed download without faststart?)");
+    }
+    if s.contains("no space left") {
+        push("frames are large PNGs — drop --keep or point the workdir at a bigger volume");
+    }
+    if s.contains("permission denied") {
+        push("the output or workdir is not writable");
+    }
+    if s.contains("does not contain any stream") {
+        push("the input has no video stream");
+    }
+    if s.contains("pixel format") {
+        push("that encoder rejects the pixel format — the fallback rungs convert to yuv420p");
+    }
+    drop(push);
+    if hints.is_empty() {
+        hints.push("raw ffmpeg output above — re-run with --keep to inspect frames/ and the failing command".into());
+    }
+    hints
+}
+
 fn write_gif(frames: &[Pixmap], fps: u32, out: &Path) -> Result<(), String> {
     let scale = 2; // half-size preview keeps files sane
     let (w, h) = (
@@ -1046,8 +1131,57 @@ fn write_gif(frames: &[Pixmap], fps: u32, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Render a project end to end. Returns the paths written.
-pub fn render(film: &Film, out: &str, mut keep_frames: bool, gif_only: bool) -> Result<Vec<PathBuf>, String> {
+/// One encode attempt; stderr tail on failure (for the interpreter).
+fn encode_attempt(
+    ff: &str,
+    enc_args: &[&str],
+    workdir: &Path,
+    fps: u32,
+    out: &str,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(ff);
+    cmd.args(["-y", "-framerate", &fps.to_string(), "-i"])
+        .arg(format!("{}/f_%05d.png", workdir.display()))
+        .args(enc_args)
+        .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+        .arg(out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let res = cmd.output().map_err(|e| e.to_string())?;
+    if res.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&res.stderr)
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+}
+
+/// Structured render result (feeds `--json` and the human summary alike).
+pub struct RenderOutcome {
+    pub outputs: Vec<PathBuf>,
+    pub encoder: Option<String>,
+    pub frames: u32,
+    pub seconds: f64,
+    /// true when the pure-Rust GIF path was used (no encoder available/all failed)
+    pub fallback: bool,
+    pub hints: Vec<String>,
+}
+
+/// Render a project end to end. Returns what was written, how, and anything
+/// the output should know (interpreted errors, fallbacks).
+pub fn render(
+    film: &Film,
+    out: &str,
+    mut keep_frames: bool,
+    gif_only: bool,
+) -> Result<RenderOutcome, String> {
     let fonts = load_fonts()?;
     let total = film.total();
     let n_frames = (total * film.fps as f64).round() as u32;
@@ -1066,57 +1200,69 @@ pub fn render(film: &Film, out: &str, mut keep_frames: bool, gif_only: bool) -> 
         px.save_png(&path).map_err(|e| format!("png write: {e}"))?;
         frames.push(px);
     }
-    println!("rendered {n_frames} frames ({}s @ {}fps)", total.round(), film.fps);
 
-    let mut written = Vec::new();
-    let use_ffmpeg = if gif_only { None } else { find_ffmpeg() };
-    match use_ffmpeg {
-        Some(ff) => {
-            let status = std::process::Command::new(&ff)
-                .args([
-                    "-y",
-                    "-framerate",
-                    &film.fps.to_string(),
-                    "-i",
-                    &format!("{}/f_%05d.png", workdir.display()),
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-crf",
-                    "17",
-                    "-movflags",
-                    "+faststart",
-                    out,
-                ])
-                .status()
-                .map_err(|e| format!("ffmpeg: {e}"))?;
-            if !status.success() {
-                return Err("ffmpeg encoding failed".into());
+    let mut outcome = RenderOutcome {
+        outputs: Vec::new(),
+        encoder: None,
+        frames: n_frames,
+        seconds: total,
+        fallback: false,
+        hints: Vec::new(),
+    };
+
+    let gif_fallback = |outcome: &mut RenderOutcome, keep: &mut bool| -> Result<(), String> {
+        let gif_path = out_path.with_extension("gif");
+        write_gif(&frames, film.fps, &gif_path)?;
+        outcome.outputs.push(gif_path);
+        outcome.fallback = true;
+        *keep = true;
+        Ok(())
+    };
+
+    if gif_only {
+        gif_fallback(&mut outcome, &mut keep_frames)?;
+    } else if let Some(ff) = find_ffmpeg() {
+        let caps = probe_encoders(&ff);
+        let mut done = false;
+        for (name, args) in LADDER {
+            if let Some(c) = &caps {
+                if !c.encoders.iter().any(|e| e == name) {
+                    continue;
+                }
             }
-            written.push(out_path.clone());
-        }
-        None => {
-            let gif_path = out_path.with_extension("gif");
-            write_gif(&frames, film.fps, &gif_path)?;
-            written.push(gif_path.clone());
-            if !gif_only {
-                println!(
-                    "note: ffmpeg not found — wrote {} instead of H.264.\n      `brew install ffmpeg` and re-run for {} (frames are kept).",
-                    gif_path.display(),
-                    out
-                );
-                keep_frames = true;
+            match encode_attempt(&ff, args, &workdir, film.fps, out) {
+                Ok(()) => {
+                    outcome.encoder = Some(name.to_string());
+                    outcome.outputs.push(out_path.clone());
+                    done = true;
+                    break;
+                }
+                Err(tail) => {
+                    for h in interpret_ffmpeg_error(&tail) {
+                        if !outcome.hints.contains(&h) {
+                            outcome.hints.push(h);
+                        }
+                    }
+                }
             }
         }
+        if !done {
+            outcome
+                .hints
+                .insert(0, "every H.264 rung failed — wrote the pure-Rust GIF instead".into());
+            gif_fallback(&mut outcome, &mut keep_frames)?;
+        }
+    } else {
+        gif_fallback(&mut outcome, &mut keep_frames)?;
+        outcome
+            .hints
+            .push("ffmpeg not found — `brew install ffmpeg` or `TASTEMCP_FFMPEG=/path/to/ffmpeg` for H.264".into());
     }
 
     if !keep_frames {
         let _ = std::fs::remove_dir_all(&workdir);
-    } else {
-        println!("frames kept in {}", workdir.display());
     }
-    Ok(written)
+    Ok(outcome)
 }
 
 // ----------------------------------------------------------------- cli ----
@@ -1222,6 +1368,7 @@ secs = 3.0
             let mut out: Option<String> = None;
             let mut keep = false;
             let mut gif_only = false;
+            let mut json_out = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1237,6 +1384,10 @@ secs = 3.0
                         gif_only = true;
                         i += 1;
                     }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
                     other => {
                         path = other.to_string();
                         i += 1;
@@ -1245,17 +1396,40 @@ secs = 3.0
             }
             let film = Film::load(&path).map_err(anyhow::Error::msg)?;
             let out = out.unwrap_or_else(|| film.out.clone());
-            println!(
-                "style: {} · {} shot(s) · {}x{} @ {}fps",
-                film.style.name,
-                film.shots.len(),
-                film.width,
-                film.height,
-                film.fps
-            );
-            let written = render(&film, &out, keep, gif_only).map_err(anyhow::Error::msg)?;
-            for p in written {
-                println!("✓ {}", p.display());
+            if !json_out {
+                println!(
+                    "style: {} · {} shot(s) · {}x{} @ {}fps",
+                    film.style.name,
+                    film.shots.len(),
+                    film.width,
+                    film.height,
+                    film.fps
+                );
+            }
+            let res = render(&film, &out, keep, gif_only).map_err(anyhow::Error::msg)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "output": res.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                        "encoder": res.encoder,
+                        "frames": res.frames,
+                        "seconds": res.seconds,
+                        "fallback_gif": res.fallback,
+                        "hints": res.hints,
+                    }))?
+                );
+            } else {
+                for p in &res.outputs {
+                    println!("✓ {}", p.display());
+                }
+                if res.fallback {
+                    println!("note: no usable H.264 encoder — pure-Rust GIF written instead");
+                }
+                for h in &res.hints {
+                    println!("  → {h}");
+                }
             }
             Ok(())
         }
@@ -1341,6 +1515,22 @@ mod tests {
         let b = render_frame(&film, &fonts, 2.7);   // mid draw
         assert!(a.encode_png().unwrap().len() > 800);
         assert!(b.encode_png().unwrap().len() > 800);
+    }
+
+    #[test]
+    fn ffmpeg_error_interpreter_has_hits() {
+        let h = interpret_ffmpeg_error("Unknown encoder 'libx264'\nError while opening encoder");
+        assert!(h.iter().any(|x| x.contains("lacks that encoder")), "{h:?}");
+        let h = interpret_ffmpeg_error("[mp4 @] Height not divisible by two");
+        assert!(h.iter().any(|x| x.contains("even dimensions")), "{h:?}");
+        let h = interpret_ffmpeg_error("weird unknown noise");
+        assert_eq!(h.len(), 1, "unmatched errors still get the generic hint");
+    }
+
+    #[test]
+    fn recovery_ladder_is_quality_ordered() {
+        assert_eq!(LADDER[0].0, "libx264");
+        assert_eq!(LADDER.last().unwrap().0, "mpeg4");
     }
 
     #[test]
