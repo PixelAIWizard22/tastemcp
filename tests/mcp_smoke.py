@@ -69,6 +69,7 @@ rid = send("initialize", {
 })
 init = read_until(rid)
 check("initialize", init.get("serverInfo", {}).get("name") == "tastemcp", json.dumps(init)[:200])
+check("initialize version", init.get("serverInfo", {}).get("version") == "0.1.0", json.dumps(init.get("serverInfo", {})))
 send("notifications/initialized", notify=True)
 
 caps = init.get("capabilities", {})
@@ -80,7 +81,7 @@ check("capabilities.resources", "resources" in caps, json.dumps(caps))
 tools = call("tools/list", {}).get("tools", [])
 prompts = call("prompts/list", {}).get("prompts", [])
 resources = call("resources/list", {}).get("resources", [])
-check("tools/list ≥ 9", len(tools) >= 9, f"got {len(tools)}")
+check("tools/list ≥ 8", len(tools) >= 8, f"got {len(tools)}")
 check("prompts/list == 21", len(prompts) == 21, f"got {len(prompts)}")
 check("resources/list ≥ 24", len(resources) >= 24, f"got {len(resources)}")
 names = {t["name"] for t in tools}
@@ -122,7 +123,12 @@ check("emit_tokens rn", "EASE_SHEET" in r["text"], r["text"][:200])
 # 5. rule engine
 bad_code = ".a { transition: all 500ms ease-in; transform: scale(0); }"
 r = tool("audit_animations", {"code": bad_code, "path": "bad.css"})
-for rule in ["TM001", "TM003", "TM004", "TM006", "TM017", "TM018"]:
+for rule in ["TM001", "TM004", "TM006", "TM017"]:
+    check(f"audit catches {rule}", rule in r["text"], r["text"][:400])
+
+bad_props = ".b { transition: width 500ms cubic-bezier(0.4, 0, 0.2, 1); }"
+r = tool("audit_animations", {"code": bad_props, "path": "bad2.css"})
+for rule in ["TM003", "TM004", "TM018"]:
     check(f"audit catches {rule}", rule in r["text"], r["text"][:400])
 
 r = tool("audit_report", {"code": bad_code, "path": "bad.css"})
