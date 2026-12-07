@@ -958,22 +958,36 @@ fn check_paint_heavy(code: &str) -> Vec<Hit> {
             return;
         }
         let l = lower(line);
+        if class_string(&l) {
+            return;
+        }
         let animates = is_real_motion(&l)
+            || (file_has(&l, &[".to(", ".from(", ".fromto(", ".set("]) && l.trim_start().starts_with('.'))
             || file_has(&l, &["gsap.", "timeline(", "tween(", "fromto(", "withtiming", "withspring"])
-            || near(code, n, 4, &["gsap.", "timeline(", "fromto(", "tween(", "withtiming", "withspring", "animate"]);
+            || near(code, n, 12, &["gsap.", "timeline(", "fromto(", "tween(", "withtiming", "withspring", "animate", "tl.", ".to(", ".from("]);
         if !animates {
             return;
         }
-        for p in ["box-shadow", "border-radius", "backdrop-filter", "filter", "color"] {
-            if l.contains(p) {
-                hits.push(hit_msg(n, line, format!("animating `{p}` repaints every frame — animate filter: drop-shadow(…) instead (color/background-color are paint-tier too)")));
+        // precise property forms — `transition-colors` CONTAINS "color"!
+        let paint = [
+            ("box-shadow", "box-shadow"),
+            ("boxshadow", "box-shadow"),
+            ("border-radius", "border-radius"),
+            ("backdrop-filter", "backdrop-filter"),
+            ("filter:", "filter"),
+            ("color:", "color"),
+            ("\"color\"", "color"),
+            ("'color'", "color"),
+        ];
+        for (needle, label) in paint {
+            if l.contains(needle) && !l.contains("transition-colors") && !l.contains("-colors") {
+                hits.push(hit_msg(n, line, format!("animating `{label}` repaints every frame — prefer transform/opacity, or pre-baked states")));
                 break;
             }
         }
     });
     hits
 }
-
 fn check_blur_ceiling(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
@@ -1140,7 +1154,7 @@ fn check_reduced_motion(code: &str) -> Vec<Hit> {
             && file_has(&ll, &[
                 "transform", "translate", "scale", "rotate", "keyframes", "fadein", "fadeout",
                 "slide", "x:", "y:", "height", "width", "clip-path", "clippath", "whileinview",
-                "entrance", "enter", "exit", "ypercent", "gsap.", "scrolltrigger", "fromto",
+                "entrance", "enter", "exit", "ypercent", "gsap", "scrolltrigger", "fromto",
             ])
     });
     let handles = file_has(&l, &[
@@ -1156,7 +1170,7 @@ fn check_reduced_motion(code: &str) -> Vec<Hit> {
                     && file_has(&ll, &[
                         "transform", "translate", "scale", "rotate", "keyframes", "fadein", "fadeout",
                         "slide", "x:", "y:", "height", "width", "clip-path", "clippath", "whileinview",
-                        "entrance", "enter", "exit", "ypercent", "gsap.", "scrolltrigger", "fromto",
+                        "entrance", "enter", "exit", "ypercent", "gsap", "scrolltrigger", "fromto",
                     ])
             })
             .map(|(i, line)| (i + 1, clip(line)))
@@ -1196,7 +1210,10 @@ fn check_hover_gate(code: &str) -> Vec<Hit> {
             return;
         }
         let ll = lower(line);
-        let js_hover = file_has(&ll, &["mouseenter", "mouseover", "onmouseenter"]) && file_has(&ll, &["gsap.", "animate", "timeline(", "tween("]);
+        let js_hover = (file_has(&ll, &["mouseenter", "mouseover", "onmouseenter"])
+            || near(code, n, 12, &["mouseenter", "mouseover", "onmouseenter"]))
+            && (file_has(&ll, &["gsap.", "gsap", "animate", "timeline(", "tween("])
+                || near(code, n, 12, &["gsap.", "animate", "timeline(", "tween(", "gsap"]));
         if !ll.contains(":hover") || class_string(&ll) {
             if !js_hover {
                 return;
@@ -1983,9 +2000,7 @@ fn check_gs_orphan_tween(code: &str) -> Vec<Hit> {
     if !(reactish(&l) && l.contains("gsap.")) {
         return Vec::new();
     }
-    if file_has(&l, &["usegsap", "gsap.context", "contextsafe"]) {
-        return Vec::new(); // only real contexts count — kill() does not stop StrictMode doubling (ground truth)
-    }
+    let file_ctx = file_has(&l, &["usegsap", "gsap.context", "contextsafe"]);
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         if is_comment(line) {
@@ -1994,8 +2009,20 @@ fn check_gs_orphan_tween(code: &str) -> Vec<Hit> {
         let ll = lower(line);
         // creation calls only — plugin registration and imports are setup,
         // not tweens (corpus FP: gsap.registerPlugin lines)
-        let creates = file_has(&ll, &["gsap.to(", "gsap.from(", "gsap.fromto(", "gsap.timeline(", "gsap.set("]);
-        if creates {
+        let creates = file_has(&ll, &["gsap.to(", "gsap.from(", "gsap.fromto(", "gsap.timeline(", "gsap.set("])
+            || (file_has(&ll, &[".to(", ".from(", ".fromto("]) && ll.trim_start().starts_with('.'));
+        if !creates {
+            return;
+        }
+        // scope-aware exemption: a tween near its context is managed; a tween
+        // in a plain useEffect of a context-using file is THE orphan case
+        // (ground truth: dot-flow.tsx)
+        let ctx_near = near(code, n, 6, &["usegsap", "gsap.context", "contextsafe"]);
+        let effect_near = near(code, n, 8, &["useeffect", "onmounted"]);
+        if ctx_near || (file_ctx && !effect_near) {
+            return;
+        }
+        {
             hits.push(hit_msg(n, line, "tween created outside useGSAP/gsap.context in React — never reverted, doubled by StrictMode".into()));
         }
     });
@@ -2087,7 +2114,7 @@ fn check_gs_trigger_per_item(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if l.contains("scrolltrigger") && near(code, n, 8, &["foreach", ".map(", "for (", "for(", "each", "{#each"]) {
+        if l.contains("scrolltrigger") && near(code, n, 16, &["foreach", ".map(", "for (", "for(", "each", "{#each"]) {
             hits.push(hit_msg(n, line, "a ScrollTrigger per item in a loop — one trigger + stagger for the group".into()));
         }
     });
@@ -2228,7 +2255,8 @@ fn check_gs_ref_read_in_cleanup(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if l.contains("killtweensof") && (l.contains(".current") || l.contains("ref")) {
+        let lifecycle = file_has(&lower(code), &["useeffect", "unmount", "ondestroy", "cleanup", "return () =>", "onmounted"]);
+        if l.contains("killtweensof") && (l.contains(".current") || l.contains("ref") || l.contains("[") || lifecycle) {
             hits.push(hit_msg(n, line, "killTweensOf(ref.current) — React has already cleared .current at unmount; kill by selector or inside the context".into()));
         }
     });
@@ -2812,6 +2840,16 @@ mod tests {
         // the real shorthand IS a sanctioned fix
         let r = rules_found(".y { animation: fade 300ms ease both; }\n.z { animation-delay: 20ms; }");
         assert!(!r.contains(&"TM037".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn paint_self_match_fixture() {
+        // `transition-colors` CONTAINS "color" — a Tailwind class is not a paint tween
+        let r = rules_found("className=\"rounded px-6 transition-colors hover:bg-gray-50\"");
+        assert!(!r.contains(&"TM019".to_string()), "{r:?}");
+        // a fluent chain vars line IS a paint tween
+        let r = rules_found("const tl = gsap.timeline();\n.to(img, {\n  filter: 'brightness(1.2)',\n});");
+        assert!(r.contains(&"TM019".to_string()), "{r:?}");
     }
 
     #[test]
