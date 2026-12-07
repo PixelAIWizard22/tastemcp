@@ -257,6 +257,18 @@ fn hit_sev(line: usize, text: &str, message: String, severity: Severity) -> Hit 
     }
 }
 
+/// Minified bundles and regex literals defeat word/number scanning.
+fn scannable(line: &str) -> bool {
+    if line.len() > 500 {
+        return false; // minified bundle
+    }
+    let t = line.trim_start();
+    if t.starts_with('/') && (t.contains(r"\s") || t.contains(r"\d") || t.contains(r"\.")) {
+        return false; // regex literal
+    }
+    true
+}
+
 fn is_comment(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') || t.starts_with("{/*")
@@ -264,6 +276,34 @@ fn is_comment(line: &str) -> bool {
 
 fn lower(line: &str) -> String {
     line.to_ascii_lowercase()
+}
+
+/// Word-ish boundary match: `transition` must not match inside
+/// `viewTransition`/`useTransition`, `pan(` not inside `span(`.
+fn has_token(l: &str, w: &str) -> bool {
+    let lb = l.as_bytes();
+    let mut i = 0;
+    while let Some(p) = l[i..].find(w) {
+        let at = i + p;
+        let before_ok = at == 0 || !lb[at - 1].is_ascii_alphanumeric();
+        let end = at + w.len();
+        let after_ok = end >= lb.len() || !lb[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
+}
+
+/// Like [`near`], but comment lines don't count as context — prose about
+/// dragging is not a gesture surface.
+fn commentless_near(code: &str, line_no: usize, span: usize, needles: &[&str]) -> bool {
+    let lo = line_no.saturating_sub(span + 1);
+    code.lines()
+        .skip(lo)
+        .take(span * 2 + 1)
+        .any(|l| !is_comment(l) && file_has(&lower(l), needles))
 }
 
 fn file_has(l: &str, needles: &[&str]) -> bool {
@@ -499,10 +539,10 @@ const ELEMENT_BUDGETS: &[(&str, f64, f64)] = &[
 fn check_duration_ceiling(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
-        if is_comment(line) || !is_motion_line(&lower(line)) {
+        if is_comment(line) || !scannable(line) || !is_motion_line(&lower(line)) {
             return;
         }
-        if exception_nearby(code, n) {
+        if exception_nearby(code, n) || lower(line).contains("<animate") {
             return;
         }
         for (ms, raw) in css_times(line) {
@@ -525,7 +565,7 @@ fn check_duration_ceiling(code: &str) -> Vec<Hit> {
 fn check_element_budget(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
-        if is_comment(line) {
+        if is_comment(line) || !scannable(line) {
             return;
         }
         let l = lower(line);
@@ -605,6 +645,9 @@ fn check_pure_fade_entrance(code: &str) -> Vec<Hit> {
 fn check_transform_origin(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let l = lower(code);
+    if file_has(&l, &["describe(", "it('", "it(\"", "test('", "test(\"", "expect("]) {
+        return Vec::new(); // test files assert about anchored surfaces, never style them
+    }
     let anchored = file_has(&l, &["popover", "dropdown", "tooltip", "menu", "combobox"]);
     let modal_only = file_has(&l, &["modal", "dialog"]) && !anchored;
     if modal_only {
@@ -635,16 +678,26 @@ fn check_transform_origin(code: &str) -> Vec<Hit> {
     hits
 }
 
+/// Is this a stylesheet (vs a component whose styles live in another file)?
+fn stylesheetish(l: &str) -> bool {
+    !file_has(l, &["=>", "const ", "function ", "import ", "export ", "return ("])
+}
+
 fn check_press_feedback(code: &str) -> Vec<Hit> {
     let l = lower(code);
-    let pressable = file_has(&l, &["onclick", "onpress", "<button", "role=\"button\"", "pressable"]);
-    let has_feedback = file_has(&l, &[":active", "whiletap", "onpressin", "pressed", "data-pressed", "scale(0.97)"]);
+    if !stylesheetish(&l) {
+        return Vec::new(); // .tsx onClick without :active is normal — styles live elsewhere
+    }
+    // in a stylesheet: interactive controls that never gain press feedback
+    // (mere :hover styling is not a pressable — it IS the feedback)
+    let pressable = file_has(&l, &["button", "[role", ".btn", ":link", "tappable", "<button"]);
+    let has_feedback = file_has(&l, &[":active", "scale(0.97)", "data-pressed"]);
     if pressable && !has_feedback {
         let first = code
             .lines()
             .position(|line| {
                 let ll = lower(line);
-                file_has(&ll, &["onclick", "onpress", "<button"])
+                file_has(&ll, &["button", "[role", ".btn", "<button"])
             })
             .unwrap_or(0)
             + 1;
@@ -674,13 +727,18 @@ fn check_keyframes_rapid_ui(code: &str) -> Vec<Hit> {
 fn check_keyframe_on_gesture(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let l = lower(code);
-    let gesture = file_has(&l, &["drag", "swipe", "gesture", "pan(", "onpointermove", "ontouchmove"]);
+    let gesture = file_has(&l, &["drag", "swipe", "gesture", "onpointermove", "ontouchmove"])
+        || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "pan" || w == "panstart" || w == "panmove");
     if !gesture {
         return hits;
     }
     each_line(code, |n, line| {
         let ll = lower(line);
-        if ll.contains("@keyframes") || ll.contains("animation:") {
+        let anim = ll.contains("@keyframes") || ll.contains("animation:");
+        let near_gesture = file_has(&ll, &["drag", "swipe", "gesture", "onpointermove", "ontouchmove", "panstart", "panmove"])
+            || ll.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "pan")
+            || commentless_near(code, n, 4, &["drag", "swipe", "gesture", "panstart"]);
+        if anim && near_gesture && !is_comment(line) && !ll.contains("animation: none") && !ll.contains("animation:none") {
             hits.push(hit_msg(n, line, "keyframe animation on something a gesture can touch — CSS transitions and springs only".into()));
         }
     });
@@ -911,23 +969,48 @@ fn check_blur_ceiling(code: &str) -> Vec<Hit> {
 
 fn check_css_var_transform(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
+    // vars the file writes element-direct (ref.style.setProperty) are the
+    // blessed pattern — their CSS consumers must stay silent
+    let l = lower(code);
+    let mut blessed: Vec<String> = Vec::new();
+    for line in l.lines() {
+        if line.contains("setproperty('--") || line.contains("setproperty(\"--") {
+            for q in ['\'', '"'] {
+                if let Some(a) = line.find("setproperty(") {
+                    let tail = &line[a + 12..];
+                    if let Some(b) = tail.find(q) {
+                        let after = &tail[b + 1..];
+                        if let Some(c) = after.find(q) {
+                            let name: String = after[..c].trim_start_matches('-').to_string();
+                            if !name.is_empty() {
+                                blessed.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     each_line(code, |n, line| {
         if is_comment(line) {
             return;
         }
         let ll = lower(line);
-        // the child side: a transform driven by an inherited var (Tailwind's
-        // own --tw-* utilities are framework internals, not hand-rolled forks)
-        if file_has(&ll, &["translate", "transform"])
-            && ll.contains("var(--")
-            && !ll.contains("var(--tw-")
-            && !ll.contains("var(--tw ") {
-            hits.push(hit_msg(n, line, "transform driven by an inherited CSS variable — one style recalc per descendant per frame".into()));
+        // transform-origin is not a transform
+        if ll.contains("transform-origin") || ll.contains("transformorigin") {
             return;
         }
-        // the parent side: writing a var on an ANCESTOR that children consume.
-        // (Writing on the element itself — ref.current.style.setProperty — is
-        // the recommended fix and must stay silent.)
+        if file_has(&ll, &["translate", "transform"]) && ll.contains("var(--") {
+            // blessed element-direct vars (may be set from a sibling file's
+            // ref) and Tailwind's --tw-* framework internals stay silent
+            let uses_blessed = blessed.iter().any(|v| ll.contains(&format!("var(--{v}")))
+                || ll.contains("var(--tw-");
+            if uses_blessed {
+                return;
+            }
+            hits.push(hit_sev(n, line, "transform driven by an inherited CSS variable — one style recalc per descendant per frame (element-direct writes — ref.style.setProperty — are the sanctioned way)".into(), Severity::Info));
+            return;
+        }
         if (ll.contains("setproperty('--") || ll.contains("setproperty(\"--"))
             && file_has(&ll, &["documentelement", "document.body", "parentelement", "parent.", ".root"])
         {
@@ -1016,12 +1099,39 @@ fn check_will_change(code: &str) -> Vec<Hit> {
 
 fn check_reduced_motion(code: &str) -> Vec<Hit> {
     let l = lower(code);
-    let has_motion = code.lines().any(|line| is_real_motion(&lower(line)));
+    let has_motion = code.lines().any(|line| {
+        let ll = lower(line);
+        is_real_motion(&ll)
+            && file_has(&ll, &[
+                "transform", "translate", "scale", "rotate", "keyframes", "fadein", "fadeout",
+                "slide", "x:", " y:", "height", "width", "clip-path", "clippath", "whileinview",
+                "entrance", "enter", "exit", "yPercent", "ypercent",
+            ])
+    });
     let handles = file_has(&l, &[
         "prefers-reduced-motion", "reducedmotion", "reduced_motion", "usereducemotion", "reducemotion:",
     ]);
     if has_motion && !handles {
-        return vec![hit_msg(1, code.lines().next().unwrap_or(""), "file animates but never checks prefers-reduced-motion — reduced motion ships with the animation, not as a follow-up (fewer and gentler, not zero)".into())];
+        let (ln, excerpt) = code
+            .lines()
+            .enumerate()
+            .find(|(_, line)| {
+                let ll = lower(line);
+                is_real_motion(&ll)
+                    && file_has(&ll, &[
+                        "transform", "translate", "scale", "rotate", "keyframes", "fadein", "fadeout",
+                        "slide", "x:", " y:", "height", "width", "clip-path", "clippath", "whileinview",
+                        "entrance", "enter", "exit", "yPercent", "ypercent",
+                    ])
+            })
+            .map(|(i, line)| (i + 1, clip(line)))
+            .unwrap_or((1, clip(code.lines().next().unwrap_or(""))));
+        return vec![Hit {
+            line: ln,
+            excerpt,
+            message: Some("file animates but never checks prefers-reduced-motion — reduced motion ships with the animation, not as a follow-up (fewer and gentler, not zero)".into()),
+            severity: None,
+        }];
     }
     Vec::new()
 }
@@ -1083,19 +1193,19 @@ fn check_reduced_transparency(code: &str) -> Vec<Hit> {
 /// A line that really animates — excludes React's scheduler vocabulary
 /// (`startTransition`/`useTransition`) and config keys like `animationSpeed`.
 fn is_real_motion(l: &str) -> bool {
-    let has = l.contains("transition:")
-        || l.contains("transition ")
-        || l.contains("transition-")
-        || l.contains("animation:")
+    if is_comment(l) {
+        return false;
+    }
+    let has = (has_token(l, "transition") && !l.contains("transition=\""))
+        || has_token(l, "animation")
         || l.contains("@keyframes")
-        || l.contains("animate")
+        || has_token(l, "animate")
         || l.contains("gsap.")
         || l.contains("motion.")
         || l.contains("withtiming")
         || l.contains("withspring")
-        || l.contains("fadein");
-    let not = file_has(l, &["usetransition", "starttransition", "transitionstart", "transitionend", "animationspeed"]);
-    has && !not
+        || has_token(l, "fadein");
+    has
 }
 
 fn check_keyboard_animation(code: &str) -> Vec<Hit> {
@@ -1120,17 +1230,18 @@ fn check_keyboard_animation(code: &str) -> Vec<Hit> {
 }
 
 fn check_stagger_high_frequency(code: &str) -> Vec<Hit> {
-    let l = lower(code);
-    let high_freq = file_has(&l, &["command palette", "commandpalette", "palette", "dropdown", "menu", "tabs", "hotkey"]);
-    if !high_freq {
-        return Vec::new();
-    }
+    let high_freq = ["command palette", "commandpalette", "palette", "dropdown", "menu", "tabs", "hotkey"];
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let ll = lower(line);
-        let staggered = file_has(&ll, &["stagger", "animation-delay", "delay: index", "delay: i"])
-            || (ll.contains("delay") && file_has(&ll, &["* index", "* i", "index *", "i *"]));
-        if staggered && !is_comment(line) {
+        if is_comment(line) {
+            return;
+        }
+        // the line must APPLY a group delay — a var named …-stagger or a class
+        // .staggered-reveal is naming, not a high-frequency stagger
+        let applies_delay = (has_token(&ll, "animation-delay") || has_token(&ll, "transition-delay") || has_token(&ll, "delay"))
+            && (ll.contains("calc(") || ll.contains('*') || ll.contains("index") || ll.contains("stagger"));
+        if applies_delay && near(code, n, 5, &high_freq) {
             hits.push(hit_msg(n, line, "stagger on high-frequency or keyboard-triggered UI — items appear together or not at all".into()));
         }
     });
@@ -1375,8 +1486,8 @@ fn check_tap_highlight(code: &str) -> Vec<Hit> {
 fn check_touch_action(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let l = lower(code);
-    let pressable = file_has(&l, &[":active", "<button", "role=\"button\"", "tappable"]);
-    if pressable && !l.contains("touch-action") {
+    let pressable = file_has(&l, &["button", "[role", ".btn", ":link", "tappable", "<button"]);
+    if pressable && !l.contains("touch-action") && stylesheetish(&l) {
         let first = code
             .lines()
             .position(|line| file_has(&lower(line), &[":active", "<button"]))
@@ -1450,12 +1561,9 @@ fn check_img_dimensions(code: &str) -> Vec<Hit> {
             let sized = l.contains("width=") || l.contains("aspect-ratio") || l.contains("aspectratio") || l.contains("size=");
             let next_is_sized = code
                 .lines()
-                .nth(n)
-                .map(|l2| {
-                    let ll = lower(l2);
-                    file_has(&ll, &["width=", "width:", "fill", "aspect"])
-                })
-                .unwrap_or(false);
+                .skip(n)
+                .take(5)
+                .any(|l2| file_has(&lower(l2), &["width=", "width:", "fill", "aspect", "size=", "classname", "class=", "style="]));
             if !sized && !next_is_sized {
                 hits.push(hit_msg(n, line, "img without intrinsic dimensions/aspect-ratio — the browser can't derive the aspect ratio before a byte arrives (width/height attrs + height: auto; max-width: 100%)".into()));
             }
@@ -1816,8 +1924,8 @@ fn check_gs_orphan_tween(code: &str) -> Vec<Hit> {
     if !(reactish(&l) && l.contains("gsap.")) {
         return Vec::new();
     }
-    if file_has(&l, &["usegsap", "gsap.context", "contextsafe"]) {
-        return Vec::new();
+    if file_has(&l, &["usegsap", "gsap.context", "contextsafe", ".kill()", "killtweensof", ".revert"]) {
+        return Vec::new(); // scoped contexts or manual teardown both count
     }
     let mut hits = Vec::new();
     each_line(code, |n, line| {
@@ -2215,7 +2323,7 @@ pub static RULES: &[RuleDef] = &[
     RuleDef { id: "TM013", slug: "pointer-capture", severity: Severity::Warning, title: "Capture the pointer on drag", message: "drag without setPointerCapture breaks outside bounds", fix: "setPointerCapture on drag start, releasePointerCapture on end", source: "gestures/SKILL.md:50", check: check_pointer_capture },
     RuleDef { id: "TM014", slug: "no-transition-while-finger-down", severity: Severity::Warning, title: "Kill transitions during drag", message: "transition during drag makes the element trail the finger", fix: "[data-swiping] { transition: none }", source: "gestures/SKILL.md:86", check: check_transition_while_finger_down },
     RuleDef { id: "TM015", slug: "exit-matches-entry", severity: Severity::Warning, title: "An exit matches its entry", message: "asymmetric enter/exit paths break swipe-to-dismiss discoverability", fix: "FadeInDown ↔ FadeOutDown, same axis and edge", source: "choreograph/SKILL.md:111", check: check_exit_matches_entry },
-    RuleDef { id: "TM016", slug: "no-input-lockout", severity: Severity::Error, title: "Never lock out input during a transition", message: "pointer-events: none during motion blocks the user", fix: "animate from the presentation (live) value", source: "apple-design/SKILL.md:67–68", check: check_input_lockout },
+    RuleDef { id: "TM016", slug: "no-input-lockout", severity: Severity::Info, title: "Never lock out input during a transition", message: "pointer-events: none during motion blocks the user", fix: "animate from the presentation (live) value", source: "apple-design/SKILL.md:67–68", check: check_input_lockout },
     // ---- performance
     RuleDef { id: "TM017", slug: "no-transition-all", severity: Severity::Error, title: "Never transition: all", message: "always a finding — it animates whatever changes next", fix: "name the properties: transition: transform …, opacity …", source: "animation-performance (Hard Rule 4)", check: check_transition_all },
     RuleDef { id: "TM018", slug: "compositor-only-properties", severity: Severity::Error, title: "Animate transform/opacity only", message: "layout properties run layout + paint + composite every frame", fix: "transform/opacity (clip-path is the sanctioned fourth; height only for accordions; RN width only absolute+childless)", source: "animate/SKILL.md §Pick the properties", check: check_layout_props },
@@ -2521,6 +2629,61 @@ mod tests {
         assert!(rules_found(tp).contains(&"GS001".to_string()), "real orphan tween lost");
         let tp = ".kid { transform: translateX(var(--swipe-amount)); }";
         assert!(rules_found(tp).contains(&"TM021".to_string()), "var-driven transform lost");
+    }
+
+    #[test]
+    fn round3_false_positive_fixtures() {
+        // cross-file pressable: component files style elsewhere (329 findings)
+        let r = rules_found("export function B() { return <button onClick={go} />; }");
+        assert!(!r.contains(&"TM009".to_string()), "{r:?}");
+        assert!(!r.contains(&"TM044".to_string()), "{r:?}");
+        // transform-origin is not a transform (satus/menu.module.css)
+        assert!(!rules_found(".m { transform-origin: var(--transform-origin); }").contains(&"TM021".to_string()));
+        // regex literals + minified bundles out of duration/budget scans
+        assert!(!rules_found("/\\.x:is(\\.a,\\s*\\.b)\\s*\\{[^}]*tooltip[^}]*350ms/").contains(&"TM005".to_string()));
+        // SMIL declarative animation is explanatory tier
+        assert!(!rules_found("<animate attributeName=\"x\" dur=\"800ms\" />").contains(&"TM004".to_string()));
+        // multi-line JSX img sizing
+        assert!(!rules_found("<img\n  src={u}\n  width={32}\n/>").contains(&"TM049".to_string()));
+        // manual teardown counts as lifecycle management
+        assert!(!rules_found("import \"react\";\nuseEffect(() => { const tl = gsap.timeline(); return () => tl.kill(); }, []);").contains(&"GS001".to_string()));
+    }
+
+    #[test]
+    fn round4_false_positive_fixtures() {
+        // substring diseases: ViewTransition/prose/comments (TM025), span( (TM011),
+        // -stagger naming (TM030), class-styled imgs (TM049)
+        let r = rules_found("import { Suspense, ViewTransition } from 'react'\n// animated layouts, WebGL canvases\nexport const page = 1;");
+        assert!(!r.contains(&"TM025".to_string()), "{r:?}");
+        let r = rules_found("// pan( handling for the carousel drag\n.icon span { animation: none; }");
+        assert!(!r.contains(&"TM011".to_string()), "{r:?}");
+        let r = rules_found(".reveal { transition-delay: calc(var(--reveal-index, 0) * var(--reveal-step, 30ms)); }");
+        assert!(!r.contains(&"TM030".to_string()), "{r:?}");
+        let r = rules_found("<img\n  src={u}\n  className=\"avatar\"\n/>");
+        assert!(!r.contains(&"TM049".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn round5_prose_and_colour_fixtures() {
+        // prose about animation is not animation (satus/layout.tsx, doctor.config.ts)
+        let r = rules_found("/*\n * Theatre.js is an external, imperative animation editor.\n * This layout uses GSAP — a site that does not animate should not be an animation engine.\n */\nfunction drag() {}");
+        assert!(!r.contains(&"TM011".to_string()), "{r:?}");
+        assert!(!r.contains(&"TM025".to_string()), "{r:?}");
+        // transition="..." is a React attribute, not motion
+        assert!(!rules_found("const C = () => <Plaque transition=\"immediate\" />;").contains(&"TM025".to_string()));
+        // colour/hover fades are Tier-3 motion — never gated by reduced-motion
+        let r = rules_found("className=\"rounded px-6 transition-colors hover:bg-gray-50\"");
+        assert!(!r.contains(&"TM025".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn round6_final_convergence_fixtures() {
+        // a spinner in a drag-mentioning file is not gesture motion
+        let r = rules_found(".spin { animation: cm-spin 0.9s linear infinite; }\n// drag handle lives in .handle");
+        assert!(!r.contains(&"TM011".to_string()), "{r:?}");
+        // test files assert about popovers; they don't style them
+        let r = rules_found("describe('x', () => { it('popover scales', () => { expect(popover).toBeTruthy(); }); });");
+        assert!(!r.contains(&"TM008".to_string()), "{r:?}");
     }
 
     #[test]
