@@ -918,7 +918,8 @@ fn check_layout_props(code: &str) -> Vec<Hit> {
             return; // documented deliberate exception (PICKER.md)
         }
         let cssish = l.contains("transition") || l.contains("animation") || l.contains("@keyframes");
-        let jsish = file_has(&l, &["animate", "initial", "exit", "variants", "withtiming", "withspring", "interpolate"]);
+        let jsish = file_has(&l, &["animate", "initial", "exit", "variants", "withtiming", "withspring", "interpolate", "gsap.", "timeline(", "tween(", "fromto(", "tl.to(", "tl.from("])
+            || near(code, n, 4, &["gsap.", "timeline(", "fromto(", "tween(", "withtiming", "withspring", "animate"]);
         if !cssish && !jsish {
             return;
         }
@@ -957,10 +958,13 @@ fn check_paint_heavy(code: &str) -> Vec<Hit> {
             return;
         }
         let l = lower(line);
-        if !(l.contains("transition") || l.contains("animation") || l.contains("animate")) {
+        let animates = is_real_motion(&l)
+            || file_has(&l, &["gsap.", "timeline(", "tween(", "fromto(", "withtiming", "withspring"])
+            || near(code, n, 4, &["gsap.", "timeline(", "fromto(", "tween(", "withtiming", "withspring", "animate"]);
+        if !animates {
             return;
         }
-        for p in ["box-shadow", "border-radius"] {
+        for p in ["box-shadow", "border-radius", "backdrop-filter", "filter", "color"] {
             if l.contains(p) {
                 hits.push(hit_msg(n, line, format!("animating `{p}` repaints every frame — animate filter: drop-shadow(…) instead (color/background-color are paint-tier too)")));
                 break;
@@ -1135,8 +1139,8 @@ fn check_reduced_motion(code: &str) -> Vec<Hit> {
         is_real_motion(&ll)
             && file_has(&ll, &[
                 "transform", "translate", "scale", "rotate", "keyframes", "fadein", "fadeout",
-                "slide", "x:", " y:", "height", "width", "clip-path", "clippath", "whileinview",
-                "entrance", "enter", "exit", "yPercent", "ypercent",
+                "slide", "x:", "y:", "height", "width", "clip-path", "clippath", "whileinview",
+                "entrance", "enter", "exit", "ypercent", "gsap.", "scrolltrigger", "fromto",
             ])
     });
     let handles = file_has(&l, &[
@@ -1151,8 +1155,8 @@ fn check_reduced_motion(code: &str) -> Vec<Hit> {
                 is_real_motion(&ll)
                     && file_has(&ll, &[
                         "transform", "translate", "scale", "rotate", "keyframes", "fadein", "fadeout",
-                        "slide", "x:", " y:", "height", "width", "clip-path", "clippath", "whileinview",
-                        "entrance", "enter", "exit", "yPercent", "ypercent",
+                        "slide", "x:", "y:", "height", "width", "clip-path", "clippath", "whileinview",
+                        "entrance", "enter", "exit", "ypercent", "gsap.", "scrolltrigger", "fromto",
                     ])
             })
             .map(|(i, line)| (i + 1, clip(line)))
@@ -1192,8 +1196,11 @@ fn check_hover_gate(code: &str) -> Vec<Hit> {
             return;
         }
         let ll = lower(line);
+        let js_hover = file_has(&ll, &["mouseenter", "mouseover", "onmouseenter"]) && file_has(&ll, &["gsap.", "animate", "timeline(", "tween("]);
         if !ll.contains(":hover") || class_string(&ll) {
-            return;
+            if !js_hover {
+                return;
+            }
         }
         if file_has(&ll, &["transform", "scale", "translate"]) {
             hits.push(hit_sev(n, line, "ungated :hover motion — sticks on touch devices; gate with @media (hover: hover) and (pointer: fine)".into(), Severity::Error));
@@ -1235,7 +1242,8 @@ fn is_real_motion(l: &str) -> bool {
         || l.contains("motion.")
         || l.contains("withtiming")
         || l.contains("withspring")
-        || has_token(l, "fadein");
+        || has_token(l, "fadein")
+        || has_token(l, "gsap");
     has
 }
 
@@ -1971,8 +1979,8 @@ fn check_gs_orphan_tween(code: &str) -> Vec<Hit> {
     if !(reactish(&l) && l.contains("gsap.")) {
         return Vec::new();
     }
-    if file_has(&l, &["usegsap", "gsap.context", "contextsafe", ".kill()", "killtweensof", ".revert"]) {
-        return Vec::new(); // scoped contexts or manual teardown both count
+    if file_has(&l, &["usegsap", "gsap.context", "contextsafe"]) {
+        return Vec::new(); // only real contexts count — kill() does not stop StrictMode doubling (ground truth)
     }
     let mut hits = Vec::new();
     each_line(code, |n, line| {
@@ -2063,7 +2071,8 @@ fn check_gs_eased_scrub(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if l.contains("scrub") && l.contains("ease") && !file_has(&l, &["ease: \"none\"", "ease: 'none'", "ease:\"none\""]) {
+        let scrubbed = l.contains("scrub") || near(code, n, 8, &["scrub"]);
+        if scrubbed && l.contains("ease") && !file_has(&l, &["ease: \"none\"", "ease: 'none'", "ease:\"none\""]) {
             hits.push(hit_msg(n, line, "easing inside a scrubbed ScrollTrigger — it fights the scrollbar; use ease: \"none\"".into()));
         }
     });
@@ -2074,7 +2083,7 @@ fn check_gs_trigger_per_item(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if l.contains("scrolltrigger") && near(code, n, 4, &["foreach", ".map(", "for (", "for("]) {
+        if l.contains("scrolltrigger") && near(code, n, 8, &["foreach", ".map(", "for (", "for(", "each", "{#each"]) {
             hits.push(hit_msg(n, line, "a ScrollTrigger per item in a loop — one trigger + stagger for the group".into()));
         }
     });
@@ -2105,8 +2114,8 @@ fn check_gs_tween_per_event(code: &str) -> Vec<Hit> {
             return;
         }
         let l = lower(line);
-        let handler = file_has(&l, &["pointermove", "mousemove", "onwheel", "wheel", "onscroll", "addEventListener('scroll'", "addEventListener(\"scroll\""]);
-        if l.contains("gsap.") && (handler || near(code, n, 3, &["pointermove", "mousemove", "onwheel"])) {
+        let handler = file_has(&l, &["pointermove", "mousemove", "onwheel", "wheel", "onscroll", "mouseenter", "mousemove", "addEventListener('scroll'", "addEventListener(\"scroll\""]);
+        if l.contains("gsap.") && (handler || near(code, n, 8, &["pointermove", "mousemove", "onwheel", "mouseenter", "onscroll"])) {
             hits.push(hit_msg(n, line, "a tween allocated on every pointer/scroll/wheel event — use quickTo/quickSetter or one tween retargeted".into()));
         }
     });
@@ -2215,7 +2224,7 @@ fn check_gs_ref_read_in_cleanup(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if l.contains("killtweensof") && l.contains(".current") && !l.trim_start().starts_with("if (") {
+        if l.contains("killtweensof") && (l.contains(".current") || l.contains("ref")) {
             hits.push(hit_msg(n, line, "killTweensOf(ref.current) — React has already cleared .current at unmount; kill by selector or inside the context".into()));
         }
     });
@@ -2694,8 +2703,10 @@ mod tests {
         assert!(!rules_found("<animate attributeName=\"x\" dur=\"800ms\" />").contains(&"TM004".to_string()));
         // multi-line JSX img sizing
         assert!(!rules_found("<img\n  src={u}\n  width={32}\n/>").contains(&"TM049".to_string()));
-        // manual teardown counts as lifecycle management
-        assert!(!rules_found("import \"react\";\nuseEffect(() => { const tl = gsap.timeline(); return () => tl.kill(); }, []);").contains(&"GS001".to_string()));
+        // ground truth flip: kill() does NOT make it context-managed (StrictMode
+        // still doubles the creation) — only real contexts exempt (their 33/33)
+        assert!(rules_found("import \"react\";\nuseEffect(() => { const tl = gsap.timeline(); return () => tl.kill(); }, []);").contains(&"GS001".to_string()));
+        assert!(!rules_found("import \"react\";\nuseGSAP(() => { gsap.to(el, { x: 1 }); });").contains(&"GS001".to_string()));
     }
 
     #[test]
@@ -2765,8 +2776,9 @@ mod tests {
         // linear is the sanctioned loop ease (GS005)
         let r = rules_found("gsap.to(a, { repeat: -1, ease: \"linear\" });");
         assert!(!r.contains(&"GS005".to_string()), "{r:?}");
-        // guarded killTweensOf is correct (GS016)
-        assert!(!rules_found("if (rootRef.current) gsap.killTweensOf(rootRef.current);").contains(&"GS016".to_string()));
+        // ground truth flip (round 10): even the guarded form reads a cleared
+        // ref at unmount — their labels call it true (2/3 of GS016's corpus set)
+        assert!(rules_found("if (rootRef.current) gsap.killTweensOf(rootRef.current);").contains(&"GS016".to_string()));
         // Array.from( is not gsap.from( (GS022)
         assert!(!rules_found("Array.from(grid.querySelectorAll('.tile'));").contains(&"GS022".to_string()));
     }
