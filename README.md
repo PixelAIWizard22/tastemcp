@@ -133,7 +133,7 @@ corpus for clients that prefer reading.
 ## Roadmap
 
 - [x] v0.1 — rule engine, token service, knowledge layer, 21 workflow prompts
-- [ ] Per-project token overrides (respect the codebase's own design tokens — extend, don't fork)
+- [x] Per-project token overrides (tastemcp.toml — extend, don't fork, whitelisted in lint)
 - [ ] `fix-layout-shift` runtime harness (drive a real browser at 2 widths, record CLS)
 - [ ] `break-ui` worst-case fixture generator
 - [ ] Rule packs per stack (React, Vue, Svelte, SwiftUI, Expo) and editor diagnostics (LSP)
