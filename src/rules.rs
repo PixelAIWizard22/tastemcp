@@ -157,6 +157,46 @@ pub fn audit(inputs: &[AuditInput], strict: bool) -> AuditReport {
     }
 }
 
+/// Walk files/dirs and audit everything auditable — the corpus runner
+/// behind the precision campaign (`tastemcp audit`).
+pub fn audit_paths(paths: &[std::path::PathBuf], strict: bool) -> AuditReport {
+    let mut inputs = Vec::new();
+    let mut stack: Vec<std::path::PathBuf> = paths.to_vec();
+    while let Some(p) = stack.pop() {
+        if p.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                for entry in rd.flatten() {
+                    let q = entry.path();
+                    let name = q.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with('.')
+                        || name == "node_modules"
+                        || name == "target"
+                        || name == "dist"
+                        || name == "build"
+                    {
+                        continue;
+                    }
+                    stack.push(q);
+                }
+            }
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "css" | "scss" | "vue" | "svelte" | "astro" | "swift") {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.len() > 2_000_000 {
+                continue;
+            }
+        }
+        if let Ok(code) = std::fs::read_to_string(&p) {
+            inputs.push(AuditInput { path: p.display().to_string(), code });
+        }
+    }
+    audit(&inputs, strict)
+}
+
 pub fn catalog_markdown() -> String {
     let mut out = format!("# tastemcp rule catalog ({} rules)\n\n", RULES.len());
     out.push_str("| id | severity | rule | fix | source |\n| --- | --- | --- | --- | --- |\n");
@@ -554,7 +594,7 @@ fn check_pure_fade_entrance(code: &str) -> Vec<Hit> {
 fn check_transform_origin(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let l = lower(code);
-    let anchored = file_has(&l, &["popover", "dropdown", "tooltip", "menu", "select", "combobox"]);
+    let anchored = file_has(&l, &["popover", "dropdown", "tooltip", "menu", "combobox"]);
     let modal_only = file_has(&l, &["modal", "dialog"]) && !anchored;
     if modal_only {
         return hits; // modals are exempt — "do not report it"
@@ -562,7 +602,7 @@ fn check_transform_origin(code: &str) -> Vec<Hit> {
     each_line(code, |n, line| {
         let ll = lower(line);
         if ll.contains("transform-origin: center") || ll.contains("origin-center") {
-            if near(code, n, 2, &["popover", "dropdown", "tooltip", "menu", "select", "combobox"])
+            if near(code, n, 2, &["popover", "dropdown", "tooltip", "menu", "combobox"])
                 && !near(code, n, 2, &["modal", "dialog"])
             {
                 hits.push(hit_sev(n, line, "transform-origin: center on an anchored surface — popovers scale from their trigger (modals are exempt)".into(), Severity::Error));
@@ -606,14 +646,14 @@ fn check_press_feedback(code: &str) -> Vec<Hit> {
 
 fn check_keyframes_rapid_ui(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let l = lower(code);
-    let rapid = file_has(&l, &["toast", "snackbar", "sonner", "toggle", "accordion", "expand", "collapse", "disclosure", "switch"]);
-    if !rapid {
-        return hits;
-    }
+    let rapid = ["toast", "snackbar", "sonner", "toggle", "accordion", "expand", "collapse", "disclosure", "switch"];
     each_line(code, |n, line| {
         let ll = lower(line);
-        if ll.contains("@keyframes") || (ll.contains("animation:") && !is_comment(line)) {
+        let anim = (ll.contains("@keyframes") || ll.contains("animation:")) && !is_comment(line);
+        if !anim || ll.contains("animation: none") || ll.contains("animation:none") {
+            return; // animation: none is the reduced-motion branch
+        }
+        if near(code, n, 3, &rapid) {
             hits.push(hit_msg(n, line, "keyframes on rapidly-added/interrupted UI — keyframes restart from zero on interruption; use a transition or spring that retargets".into()));
         }
     });
@@ -859,19 +899,27 @@ fn check_blur_ceiling(code: &str) -> Vec<Hit> {
 
 fn check_css_var_transform(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let l = lower(code);
-    let sets_var = l.contains("setproperty('--") || l.contains("setproperty(\"--");
     each_line(code, |n, line| {
         if is_comment(line) {
             return;
         }
         let ll = lower(line);
-        if ll.contains("setproperty('--") || ll.contains("setproperty(\"--") {
-            if file_has(&ll, &["px", "'"]) {
-                hits.push(hit_msg(n, line, "driving a child's transform from a CSS variable on the parent — it recalculates styles for every descendant; set transform on the element directly".into()));
-            }
-        } else if sets_var && file_has(&ll, &["translate", "transform"]) && ll.contains("var(--") {
+        // the child side: a transform driven by an inherited var (Tailwind's
+        // own --tw-* utilities are framework internals, not hand-rolled forks)
+        if file_has(&ll, &["translate", "transform"])
+            && ll.contains("var(--")
+            && !ll.contains("var(--tw-")
+            && !ll.contains("var(--tw ") {
             hits.push(hit_msg(n, line, "transform driven by an inherited CSS variable — one style recalc per descendant per frame".into()));
+            return;
+        }
+        // the parent side: writing a var on an ANCESTOR that children consume.
+        // (Writing on the element itself — ref.current.style.setProperty — is
+        // the recommended fix and must stay silent.)
+        if (ll.contains("setproperty('--") || ll.contains("setproperty(\"--"))
+            && file_has(&ll, &["documentelement", "document.body", "parentelement", "parent.", ".root"])
+        {
+            hits.push(hit_msg(n, line, "driving a child's transform from a CSS variable on an ancestor — set transform on the element directly".into()));
         }
     });
     hits
@@ -901,16 +949,20 @@ const NON_SETTERS: &[&str] = &[
 ];
 
 fn check_setstate_per_frame(code: &str) -> Vec<Hit> {
-    let l = lower(code);
-    let busy = file_has(&l, &[
-        "requestanimationframe", "pointermove", "onscroll", "ondrag", "useanimatedscrollhandler", "scrollhandler",
-    ]);
-    if !busy {
-        return Vec::new();
-    }
     let mut hits = Vec::new();
+    let frame_ctx = ["requestanimationframe", "useframe", "onupdate", "ticker.add", "pointermove", "onscroll", "scrollhandler"];
     each_line(code, |n, line| {
         if is_comment(line) {
+            return;
+        }
+        let l = lower(line);
+        // line-level gating: the setter call must sit IN the per-frame window,
+        // not merely somewhere in a file that scrolls
+        if !near(code, n, 3, &frame_ctx) {
+            return;
+        }
+        // declarations and method calls on objects are not React state
+        if l.contains("usestate") || l.contains("usetransition") || l.contains(".set") || l.contains("await ") {
             return;
         }
         for word in line.split(|c: char| !(c.is_ascii_alphanumeric())) {
@@ -952,7 +1004,7 @@ fn check_will_change(code: &str) -> Vec<Hit> {
 
 fn check_reduced_motion(code: &str) -> Vec<Hit> {
     let l = lower(code);
-    let has_motion = file_has(&l, &["transition", "@keyframes", "animation:", "animate", "motion.", "withtiming", "withspring", "fadein"]);
+    let has_motion = code.lines().any(|line| is_real_motion(&lower(line)));
     let handles = file_has(&l, &[
         "prefers-reduced-motion", "reducedmotion", "reduced_motion", "usereducemotion", "reducemotion:",
     ]);
@@ -1016,20 +1068,39 @@ fn check_reduced_transparency(code: &str) -> Vec<Hit> {
 
 // ---------------------------------------------------- frequency & purpose ----
 
+/// A line that really animates — excludes React's scheduler vocabulary
+/// (`startTransition`/`useTransition`) and config keys like `animationSpeed`.
+fn is_real_motion(l: &str) -> bool {
+    let has = l.contains("transition:")
+        || l.contains("transition ")
+        || l.contains("transition-")
+        || l.contains("animation:")
+        || l.contains("@keyframes")
+        || l.contains("animate")
+        || l.contains("gsap.")
+        || l.contains("motion.")
+        || l.contains("withtiming")
+        || l.contains("withspring")
+        || l.contains("fadein");
+    let not = file_has(l, &["usetransition", "starttransition", "transitionstart", "transitionend", "animationspeed"]);
+    has && !not
+}
+
 fn check_keyboard_animation(code: &str) -> Vec<Hit> {
     let l = lower(code);
-    let hotkey = file_has(&l, &[
-        "hotkey", "shortcut", "onkeydown", "cmd+k", "meta+k", "ctrl+k", "⌘", "command palette", "commandpalette", "cmdk",
-    ]);
-    if !hotkey {
+    let hotkey_words = ["hotkey", "shortcut", "onkeydown", "cmd+k", "meta+k", "ctrl+k", "⌘", "command palette", "commandpalette", "cmdk"];
+    if !file_has(&l, &hotkey_words) {
         return Vec::new();
     }
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let ll = lower(line);
-        if (ll.contains("transition") || ll.contains("animate") || ll.contains("duration") || ll.contains("animation"))
-            && !is_comment(line)
-        {
+        if is_comment(line) || !is_real_motion(&ll) {
+            return;
+        }
+        // the keyboard context must be at the line or close by — not just
+        // somewhere in the same file
+        if ll.contains("hotkey") || near(code, n, 5, &hotkey_words) {
             hits.push(hit_msg(n, line, "keyboard-initiated actions are a disqualifier, not a judgment call — no animation (100×/day tier; Raycast has none and that is correct)".into()));
         }
     });
@@ -1733,12 +1804,19 @@ fn check_gs_orphan_tween(code: &str) -> Vec<Hit> {
     if !(reactish(&l) && l.contains("gsap.")) {
         return Vec::new();
     }
-    if file_has(&l, &["usegsap", "gsap.context", "gsap.context(", "contextsafe"]) {
+    if file_has(&l, &["usegsap", "gsap.context", "contextsafe"]) {
         return Vec::new();
     }
     let mut hits = Vec::new();
     each_line(code, |n, line| {
-        if !is_comment(line) && lower(line).contains("gsap.") {
+        if is_comment(line) {
+            return;
+        }
+        let ll = lower(line);
+        // creation calls only — plugin registration and imports are setup,
+        // not tweens (corpus FP: gsap.registerPlugin lines)
+        let creates = file_has(&ll, &["gsap.to(", "gsap.from(", "gsap.fromto(", "gsap.timeline(", "gsap.set("]);
+        if creates {
             hits.push(hit_msg(n, line, "tween created outside useGSAP/gsap.context in React — never reverted, doubled by StrictMode".into()));
         }
     });
@@ -2056,6 +2134,10 @@ fn check_gs_stacked_from(code: &str) -> Vec<Hit> {
         if is_comment(line) {
             return;
         }
+        // minified bundles: quoted-string extraction is garbage there
+        if line.len() > 500 {
+            return;
+        }
         let l = lower(line);
         if !(l.contains("from(") || l.contains("fromto(") || l.contains("from_to(")) {
             return;
@@ -2115,7 +2197,7 @@ pub static RULES: &[RuleDef] = &[
     RuleDef { id: "TM008", slug: "transform-origin-at-trigger", severity: Severity::Warning, title: "Anchored surfaces scale from the trigger", message: "anchored popovers/menus/tooltips without trigger origin teleport instead of growing", fix: "transform-origin: var(--transform-origin); modals are exempt — do not report them", source: "review-animations/STANDARDS.md:54–58", check: check_transform_origin },
     RuleDef { id: "TM009", slug: "press-feedback-required", severity: Severity::Warning, title: "Pressables need press feedback", message: "click-only pressables feel dead", fix: ":active { transform: scale(0.97) } + transition: transform 160ms var(--ease-out); respond on pointerdown", source: "review-animations/STANDARDS.md:59", check: check_press_feedback },
     // ---- interruptibility & gestures
-    RuleDef { id: "TM010", slug: "no-keyframes-on-rapid-ui", severity: Severity::Error, title: "No keyframes on interrupted UI", message: "keyframes restart from zero on interruption", fix: "transition or spring that retargets (a toast is a simple enter/exit)", source: "review-animations/STANDARDS.md:79–87", check: check_keyframes_rapid_ui },
+    RuleDef { id: "TM010", slug: "no-keyframes-on-rapid-ui", severity: Severity::Warning, title: "No keyframes on interrupted UI", message: "keyframes restart from zero on interruption", fix: "transition or spring that retargets (a toast is a simple enter/exit)", source: "review-animations/STANDARDS.md:79–87", check: check_keyframes_rapid_ui },
     RuleDef { id: "TM011", slug: "no-keyframes-on-gesture", severity: Severity::Error, title: "No keyframes on gesture-driven UI", message: "anything a drag/swipe can touch must not run keyframes", fix: "CSS transitions and springs only", source: "gestures/SKILL.md:43", check: check_keyframe_on_gesture },
     RuleDef { id: "TM012", slug: "dismiss-on-velocity-or-distance", severity: Severity::Error, title: "Dismiss on velocity OR distance", message: "distance-only dismissal makes flicks feel ignored", fix: "velocity |distance|/elapsedMs > ~0.11 or ~40–50% of travel", source: "gestures/SKILL.md:37 (STANDARDS.md:139)", check: check_dismiss_velocity },
     RuleDef { id: "TM013", slug: "pointer-capture", severity: Severity::Warning, title: "Capture the pointer on drag", message: "drag without setPointerCapture breaks outside bounds", fix: "setPointerCapture on drag start, releasePointerCapture on end", source: "gestures/SKILL.md:50", check: check_pointer_capture },
@@ -2127,17 +2209,17 @@ pub static RULES: &[RuleDef] = &[
     RuleDef { id: "TM018", slug: "compositor-only-properties", severity: Severity::Error, title: "Animate transform/opacity only", message: "layout properties run layout + paint + composite every frame", fix: "transform/opacity (clip-path is the sanctioned fourth; height only for accordions; RN width only absolute+childless)", source: "animate/SKILL.md §Pick the properties", check: check_layout_props },
     RuleDef { id: "TM019", slug: "paint-heavy-property", severity: Severity::Warning, title: "Don't animate paint-heavy properties", message: "box-shadow/border-radius repaint every frame", fix: "animate filter: drop-shadow() instead of box-shadow", source: "animation-performance/SKILL.md:80–93", check: check_paint_heavy },
     RuleDef { id: "TM020", slug: "blur-ceiling", severity: Severity::Warning, title: "Animated blur under 20px", message: "heavy blur is expensive (especially Safari)", fix: "2–5px is enough to soften a crossfade", source: "animation-performance/SKILL.md:158", check: check_blur_ceiling },
-    RuleDef { id: "TM021", slug: "no-parent-css-var-transform", severity: Severity::Error, title: "No transforms driven by inherited CSS variables", message: "an inherited variable recalcs styles for every descendant per frame", fix: "set transform on the element directly (one-shot --delay vars are fine)", source: "animate/SKILL.md §Pick the properties", check: check_css_var_transform },
+    RuleDef { id: "TM021", slug: "no-parent-css-var-transform", severity: Severity::Warning, title: "No transforms driven by inherited CSS variables", message: "an inherited variable recalcs styles for every descendant per frame", fix: "set transform on the element directly (one-shot --delay vars are fine)", source: "animate/SKILL.md §Pick the properties", check: check_css_var_transform },
     RuleDef { id: "TM022", slug: "main-thread-motion", severity: Severity::Info, title: "Main-thread Motion features", message: "layout/layoutId/onUpdate/transformTemplate run on the main thread in every version", fix: "keep them off busy pages; shorthands x/y/scale/rotate need motion ≥ 14.2 to be accelerated", source: "animation-performance/SKILL.md:119–123", check: check_main_thread_motion },
     RuleDef { id: "TM023", slug: "no-setstate-per-frame", severity: Severity::Warning, title: "No setState in per-frame handlers", message: "one render per frame blows the 16.7ms budget alone", fix: "write refs / motion values / shared values", source: "animation-performance/SKILL.md:127–140", check: check_setstate_per_frame },
     RuleDef { id: "TM024", slug: "will-change-sparingly", severity: Severity::Info, title: "will-change is temporary", message: "permanent will-change keeps layers and GPU memory around for nothing", fix: "will-change: transform, added right before the animation and dropped after", source: "animation-performance/SKILL.md:160–172", check: check_will_change },
     // ---- accessibility
-    RuleDef { id: "TM025", slug: "reduced-motion-required", severity: Severity::Error, title: "Reduced motion ships with the animation", message: "motion without a prefers-reduced-motion path excludes users", fix: "fewer and gentler under prefers-reduced-motion: keep opacity/color (fade 0.2s ease), drop transform/position", source: "review-animations/STANDARDS.md:160–177", check: check_reduced_motion },
+    RuleDef { id: "TM025", slug: "reduced-motion-required", severity: Severity::Warning, title: "Reduced motion ships with the animation", message: "motion without a prefers-reduced-motion path excludes users", fix: "fewer and gentler under prefers-reduced-motion: keep opacity/color (fade 0.2s ease), drop transform/position", source: "review-animations/STANDARDS.md:160–177", check: check_reduced_motion },
     RuleDef { id: "TM026", slug: "reduced-motion-not-zero", severity: Severity::Warning, title: "Reduced ≠ zero", message: "blanket animation:none removes all feedback", fix: "keep opacity/color feedback at fade 0.2s ease", source: "improve-animations/AUDIT.md:96", check: check_reduced_motion_zero },
     RuleDef { id: "TM027", slug: "hover-gate-touch", severity: Severity::Warning, title: "Gate :hover for touch", message: "ungated :hover motion sticks on touch devices", fix: "@media (hover: hover) and (pointer: fine); :active needs no gating", source: "mobile-native (Never Ship) + STANDARDS.md:167–169", check: check_hover_gate },
     RuleDef { id: "TM028", slug: "reduced-transparency-fallback", severity: Severity::Info, title: "Frost needs a fallback", message: "translucent surfaces ignoring prefers-reduced-transparency / prefers-contrast", fix: "offer a frost-free solid surface", source: "apple-design/SKILL.md:207–221", check: check_reduced_transparency },
     // ---- frequency & purpose
-    RuleDef { id: "TM029", slug: "no-keyboard-animation", severity: Severity::Error, title: "Keyboard-initiated actions don't animate", message: "a disqualifier, not a judgment call — 100×/day reads as delay", fix: "instant state change (Raycast has no open animation and that is correct)", source: "review-animations/STANDARDS.md:9–14", check: check_keyboard_animation },
+    RuleDef { id: "TM029", slug: "no-keyboard-animation", severity: Severity::Warning, title: "Keyboard-initiated actions don't animate", message: "a disqualifier, not a judgment call — 100×/day reads as delay", fix: "instant state change (Raycast has no open animation and that is correct)", source: "review-animations/STANDARDS.md:9–14", check: check_keyboard_animation },
     RuleDef { id: "TM030", slug: "no-stagger-high-frequency", severity: Severity::Error, title: "No stagger on high-frequency UI", message: "staggered dropdown/menu/palette items make the group feel slow", fix: "items appear together or not at all", source: "choreograph/SKILL.md (Hard Rule 2)", check: check_stagger_high_frequency },
     RuleDef { id: "TM031", slug: "no-fade-in-everything", severity: Severity::Warning, title: "Fade-ins on every section", message: "scroll reveals everywhere hold content back from fast scrollers", fix: "animate only where motion earns its place; reveal once ({ once: true })", source: "remove-animations/SKILL.md:60,87", check: check_fade_everything },
     RuleDef { id: "TM032", slug: "no-hover-scale-cards", severity: Severity::Info, title: "Hover scale on cards", message: "decoration on non-primary actions rarely survives the gate", fix: "color/opacity ≤150ms (scale belongs to the primary action only)", source: "remove-animations/SKILL.md:88,66–68", check: check_hover_scale_cards },
@@ -2188,7 +2270,7 @@ pub static RULES: &[RuleDef] = &[
     RuleDef { id: "TM071", slug: "swift-withanimation-same-frame", severity: Severity::Error, title: "withAnimation runs on the event's frame", message: "an async hop before the state change makes UI lag the gesture", fix: "state change synchronously in the callback; Task only for the work after", source: "write-swift/SKILL.md:185", check: check_swift_withanimation },
     RuleDef { id: "TM072", slug: "swift-visual-effect-no-self", severity: Severity::Warning, title: "No self in @Sendable SwiftUI closures", message: "visualEffect/Shape.path/Layout run off the main thread", fix: "capture the one value: [pulse]", source: "write-swift/SKILL.md:177–183", check: check_swift_visual_effect },
     // ---- gsap lifecycle (distilled from mehShekari/gsap-motion, MIT)
-    RuleDef { id: "GS001", slug: "gs-orphan-tween", severity: Severity::Error, title: "GSAP tween outside a context (React)", message: "never reverted, doubled by StrictMode", fix: "useGSAP(...) or gsap.context(fn, root) with revert()", source: "gsap-motion (MIT) `orphan-tween`", check: check_gs_orphan_tween },
+    RuleDef { id: "GS001", slug: "gs-orphan-tween", severity: Severity::Warning, title: "GSAP tween outside a context (React)", message: "never reverted, doubled by StrictMode", fix: "useGSAP(...) or gsap.context(fn, root) with revert()", source: "gsap-motion (MIT) `orphan-tween`", check: check_gs_orphan_tween },
     RuleDef { id: "GS002", slug: "gs-unregistered-plugin", severity: Severity::Error, title: "Plugin never registered", message: "an unregistered plugin's properties are silently ignored", fix: "gsap.registerPlugin(...) at module scope (waive if registered in another file)", source: "gsap-motion (MIT) `unregistered-plugin`", check: check_gs_unregistered_plugin },
     RuleDef { id: "GS003", slug: "gs-dev-tool-shipped", severity: Severity::Error, title: "Dev tooling shipped", message: "markers/GSDevTools in production code", fix: "guard with a dev condition or remove before shipping", source: "gsap-motion (MIT) `dev-tool-shipped`", check: check_gs_dev_tool },
     RuleDef { id: "GS004", slug: "gs-never-completes", severity: Severity::Error, title: "onComplete beside repeat: -1", message: "the callback can never fire", fix: "drop the callback or stop the loop", source: "gsap-motion (MIT) `never-completes`", check: check_gs_never_completes },
@@ -2376,6 +2458,57 @@ mod tests {
         assert!(v.contains(&"GS021".to_string()), "{v:?}"); // dangling listener
         assert!(v.contains(&"GS020".to_string()), "{v:?}"); // origin beside scale
         assert!(v.contains(&"GS022".to_string()), "{v:?}"); // stacked .card froms
+    }
+
+    #[test]
+    fn setstate_false_positive_fixtures() {
+        // corpus: satus/bench-rerender.ts, careercompass/page.tsx (2026-12-07)
+        let fp = "await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });\nawait page.setViewportSize({ width, height: 800 });\nrequestAnimationFrame(() => {});\nconst [loading, setLoading] = useState(true);\nfunction onScroll() { requestAnimationFrame(step); }";
+        assert!(!rules_found(fp).contains(&"TM023".to_string()), "API setters/declarations flagged");
+        let tp = "useFrame(() => { requestAnimationFrame(() => setCount(c + 1)); });";
+        assert!(rules_found(tp).contains(&"TM023".to_string()), "real per-frame state must still fire");
+    }
+
+    #[test]
+    fn keyboard_false_positive_fixtures() {
+        // corpus: satus/index.tsx + react-scan-provider.tsx (2026-12-07)
+        let fp = "import { cmdk } from 'cmdk';\nconst [isPending, startTransition] = useTransition();\nstartTransition(async () => {});\nexport const animationSpeed = 'fast';";
+        assert!(!rules_found(fp).contains(&"TM029".to_string()), "scheduler words flagged");
+        let tp = "// command palette open\n.palette { transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1); }\n@media (prefers-reduced-motion: reduce) { .palette { transition: none; } }";
+        assert!(rules_found(tp).contains(&"TM029".to_string()), "real palette motion must still fire");
+    }
+
+    #[test]
+    fn stacked_from_minified_bundle_fixture() {
+        // corpus: card-master/background.js (2026-12-07)
+        let minified = format!("(()=>{{var e={{'.card':1,'.card':2}};{} }})();", "x".repeat(600));
+        assert!(!rules_found(&minified).contains(&"GS022".to_string()), "minified bundle flagged");
+    }
+
+    #[test]
+    fn round2_false_positive_fixtures() {
+        // GS001 setup lines (satus/scroll-trigger.tsx)
+        assert!(!rules_found("import { gsap } from 'gsap';\ngsap.registerPlugin(GSAPScrollTrigger);").contains(&"GS001".to_string()));
+        // TM021 element-direct var write IS the recommended fix (satus/index.tsx)
+        assert!(!rules_found("overlayRef.current.style.setProperty('--progress', String(1 - progress))").contains(&"TM021".to_string()));
+        // TM008 <select> form modules are not anchored popovers (satus/fields.module.css)
+        let r = rules_found(".select { transition: opacity 200ms cubic-bezier(0.23, 1, 0.32, 1); }\n@media (prefers-reduced-motion: reduce) { .select { transition: none; } }");
+        assert!(!r.contains(&"TM008".to_string()), "{r:?}");
+        // TM010 animation: none is the reduced-motion branch (satus/global.css)
+        let r = rules_found("/* toggle */\n@media (prefers-reduced-motion: reduce) { .x { animation: none; } }");
+        assert!(!r.contains(&"TM010".to_string()), "{r:?}");
+        // TM021 Tailwind's --tw-* transform vars are framework internals
+        assert!(!rules_found(".t { transform: translate3d(var(--tw-translate-x), var(--tw-translate-y), 0); }").contains(&"TM021".to_string()));
+        // TM025 useTransition is not animation (satus/page.tsx)
+        assert!(!rules_found("import { draftMode } from 'next/headers'\nconst [p, startTransition] = useTransition();").contains(&"TM025".to_string()));
+    }
+
+    #[test]
+    fn round2_true_positives_still_fire() {
+        let tp = "const ctxNote = 1;\nfunction C(){ useEffect(() => { gsap.to(ref.current, { x: 100 }); }, []); }\nimport 'react';";
+        assert!(rules_found(tp).contains(&"GS001".to_string()), "real orphan tween lost");
+        let tp = ".kid { transform: translateX(var(--swipe-amount)); }";
+        assert!(rules_found(tp).contains(&"TM021".to_string()), "var-driven transform lost");
     }
 
     #[test]

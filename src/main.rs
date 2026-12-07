@@ -24,6 +24,36 @@ async fn main() -> anyhow::Result<()> {
                 Err(e) => anyhow::bail!(e),
             }
         }
+        // `tastemcp audit [paths...] [--json] [--strict]` — rule engine over files
+        Some("audit") => {
+            let mut paths: Vec<std::path::PathBuf> = Vec::new();
+            let mut json_out = false;
+            let mut strict = false;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--json" => json_out = true,
+                    "--strict" => strict = true,
+                    other => paths.push(std::path::PathBuf::from(other)),
+                }
+            }
+            if paths.is_empty() {
+                paths.push(std::path::PathBuf::from("src"));
+            }
+            let report = tastemcp::rules::audit_paths(&paths, strict);
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "files": report.files.len(),
+                    "findings": report.findings,
+                    "counts": report.counts,
+                }))?);
+            } else {
+                println!("tastemcp audit — {} file(s), {} finding(s)", report.files.len(), report.findings.len());
+                for f in &report.findings {
+                    println!("{} [{}:{}] {}:{} — {}", f.severity.tag(), f.rule, f.severity.as_str(), f.path, f.line, f.message);
+                }
+            }
+            Ok(())
+        }
         // `tastemcp tokens [category]` — the resolved token catalog (incl. project overrides)
         Some("tokens") => {
             let cat = args.get(1).map(String::as_str);
