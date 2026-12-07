@@ -1419,8 +1419,12 @@ fn check_choreography_blocks(code: &str) -> Vec<Hit> {
 
 fn check_fill_mode(code: &str) -> Vec<Hit> {
     let l = lower(code);
+    let shorthand_both = code.lines().any(|ln| {
+        let ll = lower(ln);
+        ll.contains("animation") && ll.contains(" both")
+    });
     if l.contains("animation-delay")
-        && !file_has(&l, &["fill-mode", "fillmode", "forwards", "backwards", " both", "steps("])
+        && !(file_has(&l, &["fill-mode", "fillmode", "forwards", "backwards", "steps("]) || shorthand_both)
     {
         let first = code
             .lines()
@@ -2798,6 +2802,16 @@ mod tests {
         assert!(!r.contains(&"TM040".to_string()), "{r:?}");
         // animation: { is a config key (TM010)
         assert!(!rules_found("module.exports = { animation: { key: {} } };").contains(&"TM010".to_string()));
+    }
+
+    #[test]
+    fn fill_mode_prose_collision_fixture() {
+        // ordinary English "both" is not the animation: … both shorthand
+        let r = rules_found("module.exports = { fix: \"both\" };\n.x { animation-delay: 50ms; }");
+        assert!(r.contains(&"TM037".to_string()), "{r:?}");
+        // the real shorthand IS a sanctioned fix
+        let r = rules_found(".y { animation: fade 300ms ease both; }\n.z { animation-delay: 20ms; }");
+        assert!(!r.contains(&"TM037".to_string()), "{r:?}");
     }
 
     #[test]
