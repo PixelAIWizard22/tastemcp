@@ -51,6 +51,17 @@ it renders even on a container with no fonts installed.
 Versus the prose-only loop: 300 lines loaded, an invented `cubic-bezier(0.4, 0, 0.2, 1)`, a
 `width` transition, and nobody notices.
 
+## Gate your CI (one line)
+
+```yaml
+- uses: PixelAIWizard22/tastemcp@main
+  with: { paths: src }        # fails the check on error-level findings
+```
+
+or raw: `tastemcp audit --fail-on error src/` (exit 1 crosses the threshold;
+`--fail-on warn|off` to tune). Deterministic — same input, same verdict, no
+model in the loop.
+
 ## `tastemcp film` — code-made films
 
 A film engine in the same binary, inspired by lemo-opuscar's approach and

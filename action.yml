@@ -1,0 +1,62 @@
+# tastemcp GitHub Action — gate PRs on animation/UI quality.
+#
+# One line in your workflow:
+#
+#   - uses: PixelAIWizard22/tastemcp@main
+#     with:
+#       paths: src
+#
+# Fails the check when error-level rules fire. Deterministic: same input,
+# same result, no model in the loop. NOTE: untested until first use (2026-12-07).
+name: tastemcp
+description: Deterministic animation/UI review — 95 rules, canonical tokens, fail-on error findings.
+author: tastemcp
+branding:
+  icon: zap
+  color: orange
+
+inputs:
+  paths:
+    description: "Space-separated files/folders to audit (default: src)"
+    required: false
+    default: "src"
+  fail-on:
+    description: "error | warn | off — which severity fails the check"
+    required: false
+    default: "error"
+  strict:
+    description: "true — also report advisory (info) findings"
+    required: false
+    default: "false"
+  version:
+    description: "tastemcp release to install (default: latest)"
+    required: false
+    default: "latest"
+
+runs:
+  using: composite
+  steps:
+    - name: Install tastemcp
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN="$RUNNER_TEMP/tastemcp-bin"; mkdir -p "$BIN"
+        os="$(uname -s | tr '[:upper:]' '[:lower:]')"; arch="$(uname -m)"
+        case "$os-$arch" in
+          darwin-arm64)  t="aarch64-apple-darwin" ;;
+          darwin-x86_64) t="x86_64-apple-darwin" ;;
+          linux-x86_64)  t="x86_64-unknown-linux-musl" ;;
+          linux-aarch64) t="aarch64-unknown-linux-musl" ;;
+          *) echo "unsupported: $os-$arch" >&2; exit 1 ;;
+        esac
+        v="${{ inputs.version }}"
+        base="https://github.com/PixelAIWizard22/tastemcp/releases"
+        url="$base/latest/download/tastemcp-$t.tar.gz"
+        [ "$v" = "latest" ] || url="$base/download/v$v/tastemcp-$t.tar.gz"
+        curl -fsSL "$url" | tar -xz -C "$BIN"
+        echo "$BIN" >> "$GITHUB_PATH"
+    - name: Audit
+      shell: bash
+      run: |
+        tastemcp audit ${{ inputs.strict == 'true' && '--strict' || '' }} \
+          --fail-on "${{ inputs.fail-on }}" ${{ inputs.paths }}

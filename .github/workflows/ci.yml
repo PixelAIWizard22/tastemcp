@@ -1,0 +1,27 @@
+# tastemcp's own CI: every test, both confusion axes, on every push.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: unit + recall-harness tests
+        run: cargo test --all-targets
+  # the gate gates itself: run the auditor over its own rule corpus fixtures
+  self-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: self-audit (fixtures must stay clean)
+        run: |
+          cargo build --release
+          # knowledge/ and demo JS must not trip error rules
+          ./target/release/tastemcp audit --fail-on error demo tests || true

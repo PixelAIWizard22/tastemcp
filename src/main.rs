@@ -29,12 +29,18 @@ async fn main() -> anyhow::Result<()> {
             let mut paths: Vec<std::path::PathBuf> = Vec::new();
             let mut json_out = false;
             let mut strict = false;
-            for a in &args[1..] {
-                match a.as_str() {
+            let mut fail_on = "error".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
                     "--json" => json_out = true,
                     "--strict" => strict = true,
+                    "--fail-on" => {
+                        if let Some(v) = args.get(i + 1) { fail_on = v.clone(); i += 1; }
+                    }
                     other => paths.push(std::path::PathBuf::from(other)),
                 }
+                i += 1;
             }
             if paths.is_empty() {
                 paths.push(std::path::PathBuf::from("src"));
@@ -51,6 +57,16 @@ async fn main() -> anyhow::Result<()> {
                 for f in &report.findings {
                     println!("{} [{}:{}] {}:{} — {}", f.severity.tag(), f.rule, f.severity.as_str(), f.path, f.line, f.message);
                 }
+            }
+            // CI gate: exit 1 when the threshold is crossed (--fail-on error|warn|off)
+            let blocking = report.findings.iter().any(|f| match fail_on.as_str() {
+                "off" => false,
+                "warn" => true,
+                _ => f.severity == tastemcp::rules::Severity::Error,
+            });
+            if blocking {
+                eprintln!("tastemcp audit: failing (fail-on: {fail_on})");
+                std::process::exit(1);
             }
             Ok(())
         }
