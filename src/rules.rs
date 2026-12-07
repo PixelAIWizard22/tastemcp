@@ -275,7 +275,13 @@ fn scannable(line: &str) -> bool {
 /// Tailwind/template class strings — word tokens inside them (`flex`, `gap-2`,
 /// `select-none`) are not property declarations.
 fn class_string(l: &str) -> bool {
-    l.contains("classname=") || l.contains("classname={") || l.contains("class=\"") || l.contains("class={")
+    if l.contains("classname=") || l.contains("classname={") || l.contains("class=\"") || l.contains("class={") {
+        return true;
+    }
+    // continuation lines of multi-line className strings
+    let t = l.trim_start();
+    (t.starts_with('"') || t.starts_with('\''))
+        && file_has(l, &["rounded", "items-", "flex ", "px-", "gap-", "border-"])
 }
 
 fn is_comment(line: &str) -> bool {
@@ -729,7 +735,8 @@ fn check_keyframes_rapid_ui(code: &str) -> Vec<Hit> {
     let rapid = ["toast", "snackbar", "sonner", "toggle", "accordion", "expand", "collapse", "disclosure", "switch"];
     each_line(code, |n, line| {
         let ll = lower(line);
-        let anim = (ll.contains("@keyframes") || ll.contains("animation:")) && !is_comment(line);
+        let anim = (ll.contains("@keyframes") || ll.contains("animation:"))
+            && !ll.contains("animation: {");
         if !anim || ll.contains("animation: none") || ll.contains("animation:none") {
             return; // animation: none is the reduced-motion branch
         }
@@ -1185,7 +1192,7 @@ fn check_hover_gate(code: &str) -> Vec<Hit> {
             return;
         }
         let ll = lower(line);
-        if !ll.contains(":hover") {
+        if !ll.contains(":hover") || class_string(&ll) {
             return;
         }
         if file_has(&ll, &["transform", "scale", "translate"]) {
@@ -1450,10 +1457,14 @@ fn check_input_zoom(code: &str) -> Vec<Hit> {
             return;
         }
         let l = lower(line);
-        if class_string(&l) {
+        if class_string(&l) || l.trim_start().starts_with('"') || l.trim_start().starts_with('\'') {
             return;
         }
-        if !(file_has(&l, &["input", "textarea"]) || has_token(&l, "select")) {
+        let inputish = has_token(&l, "input")
+            && !file_has(&l, &["border-input", "input-", "pointer-events"])
+            || file_has(&l, &["textarea"])
+            || (has_token(&l, "select") && !file_has(&l, &["select-none", "user-select", "select_disabled"]));
+        if !inputish {
             return;
         }
         for px in ["10px", "11px", "12px", "13px", "14px", "15px"] {
@@ -1589,7 +1600,7 @@ fn check_img_dimensions(code: &str) -> Vec<Hit> {
     each_line(code, |n, line| {
         let l = lower(line);
         if l.contains("<img") && !is_comment(line) {
-            let sized = l.contains("width=") || l.contains("aspect-ratio") || l.contains("aspectratio") || l.contains("size=");
+            let sized = file_has(&l, &["width=", "aspect-ratio", "aspectratio", "size=", "classname", "class=", "style="]);
             let next_is_sized = code
                 .lines()
                 .skip(n)
@@ -1696,6 +1707,11 @@ fn check_grapheme_initials(code: &str) -> Vec<Hit> {
             return;
         }
         let l = lower(line);
+        // `x.charAt(0).toUpperCase() + x.slice(1)` is title-casing, not initials
+        let capitalize = l.contains(".slice(1") || l.contains(".slice(0, 1)") && l.contains("touppercase");
+        if (capitalize && l.contains("charat(0)")) && !l.contains("split") {
+            return;
+        }
         if file_has(&l, &[".charat(0)", "[0][0]", ".split(' ')[0][0]", ".split(\" \")[0][0]"]) {
             hits.push(hit_msg(n, line, "initials via charAt/indexing — breaks grapheme clusters and suffixes (Jr, II); use Intl.Segmenter, skip suffixes, fall back to an icon".into()));
         }
@@ -2753,6 +2769,23 @@ mod tests {
         assert!(!rules_found("if (rootRef.current) gsap.killTweensOf(rootRef.current);").contains(&"GS016".to_string()));
         // Array.from( is not gsap.from( (GS022)
         assert!(!rules_found("Array.from(grid.querySelectorAll('.tile'));").contains(&"GS022".to_string()));
+    }
+
+    #[test]
+    fn round9_tail_class_fixtures() {
+        // colour-only Tailwind hover in class strings (TM027)
+        let r = rules_found("className=\"hover:text-gray-900 dark:hover:text-black transition-colors\"");
+        assert!(!r.contains(&"TM027".to_string()), "{r:?}");
+        // title-casing is not avatar initials (TM056)
+        let r = rules_found("const heading = base.charAt(0).toUpperCase() + base.slice(1);");
+        assert!(!r.contains(&"TM056".to_string()), "{r:?}");
+        // same-line className = sized img (TM049)
+        assert!(!rules_found("<img className={cls} src={u} alt=\"\" />").contains(&"TM049".to_string()));
+        // border-input / select-none are not form fields (TM040)
+        let r = rules_found("\"min-h-[2.5rem] w-full rounded-3xl border border-input bg-background\"\n\"\" + \"flex cursor-default select-none items-center\"");
+        assert!(!r.contains(&"TM040".to_string()), "{r:?}");
+        // animation: { is a config key (TM010)
+        assert!(!rules_found("module.exports = { animation: { key: {} } };").contains(&"TM010".to_string()));
     }
 
     #[test]
