@@ -429,20 +429,31 @@ fn check_weak_builtin_ease(code: &str) -> Vec<Hit> {
         if !(l.contains("transition") || l.contains("animation")) || l.contains("var(--") {
             return;
         }
-        // the easing is conventionally the last token of the shorthand
-        let tokens: Vec<&str> = l.split_whitespace().collect();
-        let Some(&last) = tokens.last() else { return };
-        let last = last.trim_end_matches(';').trim_end_matches(',');
+        // the easing is conventionally the last meaningful token of the
+        // shorthand — trim trailing braces/punctuation so `ease-out; }` works
+        let mut last = "";
+        for t in l.split_whitespace().rev() {
+            let t = t.trim_end_matches(|c: char| {
+                c == ';' || c == ',' || c == ')' || c == '}' || c == '"' || c == '\''
+            });
+            let t = t.trim_start_matches(|c: char| c == '(' || c == '"' || c == '\'');
+            if !t.is_empty() && t != "}" && t != "{" {
+                last = t;
+                break;
+            }
+        }
         match last {
             "ease-out" | "ease-in-out" => {
                 hits.push(hit_msg(n, line, format!("built-in `{last}` is too weak for a deliberate animation — use the token curve cubic-bezier(0.23, 1, 0.32, 1) / (0.77, 0, 0.175, 1) via var(--ease-*)")));
             }
             "ease" => {
-                // sanctioned: Sonner's 400ms toast; hover/color change
+                // sanctioned: Sonner's 400ms toast; hover/color change; and the
+                // corpus's own reduced-motion fallback (`fade 0.2s ease`)
                 let toast_ok = l.contains("400ms") && file_has(&l, &["toast", "sonner"]);
                 let hover_ok = file_has(&l, &["color", "background"]) && !file_has(&l, &["transform", "opacity"]);
-                if !toast_ok && !hover_ok {
-                    hits.push(hit_msg(n, line, "bare `ease` on a deliberate animation — built-in easings are too weak (the 400ms Sonner toast is the named exception)".into()));
+                let reduced_ok = near(code, n, 3, &["prefers-reduced-motion"]);
+                if !toast_ok && !hover_ok && !reduced_ok {
+                    hits.push(hit_msg(n, line, "bare `ease` on a deliberate animation — built-in easings are too weak (Sonner's 400ms toast and the reduced-motion fallback are the named exceptions)".into()));
                 }
             }
             _ => {}
@@ -885,7 +896,8 @@ fn check_blur_ceiling(code: &str) -> Vec<Hit> {
             return;
         }
         for args in fn_args(&lower(line), "blur") {
-            if let Some(vals) = floats(args) {
+            // blur(30px) — the unit suffix must not defeat the number parse
+            if let Some(vals) = floats(&args.replace("px", "")) {
                 if let Some(&px) = vals.first() {
                     if px >= 20.0 {
                         hits.push(hit_msg(n, line, format!("blur({px}px) over the 20px ceiling — heavy blur is expensive (especially Safari); 2–5px is enough to soften a crossfade")));
