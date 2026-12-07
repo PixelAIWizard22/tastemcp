@@ -80,7 +80,7 @@ pub const MUST_FIRE: &[(&str, &str)] = &[
     ("TM045", ".carousel { touch-action: none; } /* scroll */"),
     ("TM046", "function on(e) { e.preventDefault(); }\n// touchmove"),
     ("TM047", "body {\n  user-select: none;\n}"),
-    ("TM048", "padding: env(safe-area-inset-bottom);"),
+    ("TM048", "<html>\n<div style=\"padding: env(safe-area-inset-bottom)\"></div>\n</html>"),
     // ---- layout shift
     ("TM049", "<img src=\"a.png\" />"),
     ("TM050", "/* fade in */\n.wrap { min-height: 100vh; }"),

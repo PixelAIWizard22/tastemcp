@@ -217,6 +217,9 @@ pub fn catalog_markdown() -> String {
 
 fn each_line(code: &str, mut f: impl FnMut(usize, &str)) {
     for (i, line) in code.lines().enumerate() {
+        if !scannable(line) {
+            continue; // minified bundles / regex literals feed nothing
+        }
         f(i + 1, line);
     }
 }
@@ -267,6 +270,12 @@ fn scannable(line: &str) -> bool {
         return false; // regex literal
     }
     true
+}
+
+/// Tailwind/template class strings — word tokens inside them (`flex`, `gap-2`,
+/// `select-none`) are not property declarations.
+fn class_string(l: &str) -> bool {
+    l.contains("classname=") || l.contains("classname={") || l.contains("class=\"") || l.contains("class={")
 }
 
 fn is_comment(line: &str) -> bool {
@@ -539,10 +548,17 @@ const ELEMENT_BUDGETS: &[(&str, f64, f64)] = &[
 fn check_duration_ceiling(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
-        if is_comment(line) || !scannable(line) || !is_motion_line(&lower(line)) {
+        if is_comment(line) || !is_motion_line(&lower(line)) {
             return;
         }
-        if exception_nearby(code, n) || lower(line).contains("<animate") {
+        let ll = lower(line);
+        if class_string(&ll)
+            || file_has(&ll, &["animation-delay", "transition-delay", "delay:", "delay="])
+            || file_has(&ll, &["infinite", "marquee", "float", "loop", "ambient"])
+        {
+            return; // delays are waits; loops are constant motion; classes are not declarations
+        }
+        if exception_nearby(code, n) || ll.contains("<animate") {
             return;
         }
         for (ms, raw) in css_times(line) {
@@ -565,11 +581,11 @@ fn check_duration_ceiling(code: &str) -> Vec<Hit> {
 fn check_element_budget(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
-        if is_comment(line) || !scannable(line) {
+        if is_comment(line) {
             return;
         }
         let l = lower(line);
-        if !is_motion_line(&l) {
+        if !is_motion_line(&l) || class_string(&l) || file_has(&l, &["animation-delay", "transition-delay", "delay:"]) {
             return;
         }
         for (el, min, max) in ELEMENT_BUDGETS {
@@ -1012,7 +1028,7 @@ fn check_css_var_transform(code: &str) -> Vec<Hit> {
             return;
         }
         if (ll.contains("setproperty('--") || ll.contains("setproperty(\"--"))
-            && file_has(&ll, &["documentelement", "document.body", "parentelement", "parent.", ".root"])
+            && file_has(&ll, &["documentelement", "document.body", "parentelement", "parentnode", "parentelement."])
         {
             hits.push(hit_msg(n, line, "driving a child's transform from a CSS variable on an ancestor — set transform on the element directly".into()));
         }
@@ -1060,10 +1076,18 @@ fn check_setstate_per_frame(code: &str) -> Vec<Hit> {
         if l.contains("usestate") || l.contains("usetransition") || l.contains(".set") || l.contains("await ") {
             return;
         }
+        if l.trim_start().starts_with("const ") || l.trim_start().starts_with("let ") || l.contains("], [") {
+            return; // `const setTimer = …`, dependency arrays
+        }
         for word in line.split(|c: char| !(c.is_ascii_alphanumeric())) {
             if word.len() > 4 && word.starts_with("set") && word[3..4].chars().all(|c| c.is_ascii_uppercase()) {
                 let lw = word.to_ascii_lowercase();
                 if NON_SETTERS.contains(&lw.as_str()) {
+                    continue;
+                }
+                // only setter CALLS: `setX(`
+                let after = &line[line.find(word).unwrap() + word.len()..];
+                if !after.trim_start().starts_with('(') {
                     continue;
                 }
                 hits.push(hit_msg(n, line, format!("{word}( in a per-frame handler — one render per frame blows the 16.7ms budget; write refs/motion values/shared values instead")));
@@ -1426,7 +1450,10 @@ fn check_input_zoom(code: &str) -> Vec<Hit> {
             return;
         }
         let l = lower(line);
-        if !file_has(&l, &["input", "textarea", "select"]) {
+        if class_string(&l) {
+            return;
+        }
+        if !(file_has(&l, &["input", "textarea"]) || has_token(&l, "select")) {
             return;
         }
         for px in ["10px", "11px", "12px", "13px", "14px", "15px"] {
@@ -1462,7 +1489,7 @@ fn check_dvh_on_hero(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if file_has(&l, &["dvh"]) && file_has(&l, &["hero", "banner", "landing", "marketing", "min-height"]) {
+        if file_has(&l, &["dvh"]) && file_has(&l, &["hero", "banner", "landing", "marketing"]) {
             hits.push(hit_msg(n, line, "dvh on a hero/marketing surface — dvh resizes mid-scroll and shifts layout; svh is stable (dvh is for full-screen overlays tracking the toolbar)".into()));
         }
     });
@@ -1511,6 +1538,9 @@ fn check_touchmove_prevent(code: &str) -> Vec<Hit> {
     if l.contains("touchmove") {
         each_line(code, |n, line| {
             let ll = lower(line);
+            if ll.contains("passive: true") {
+                return; // a passive listener cannot preventDefault at all
+            }
             if ll.contains("touchmove") || (near(code, n, 3, &["touchmove"]) && ll.contains("preventdefault()")) {
                 if ll.contains("preventdefault") || near(code, n, 3, &["preventdefault"]) {
                     hits.push(hit_msg(n, line, "touchmove + preventDefault() to stop overscroll — blocks scrolling and forces non-passive listeners; use overscroll-behavior".into()));
@@ -1540,7 +1570,8 @@ fn check_user_select_body(code: &str) -> Vec<Hit> {
 
 fn check_viewport_fit(code: &str) -> Vec<Hit> {
     let l = lower(code);
-    if l.contains("env(safe-area-inset") && !l.contains("viewport-fit=cover") {
+    let htmlish = file_has(&l, &["<html", "<meta", "<!doctype"]);
+    if htmlish && l.contains("env(safe-area-inset") && !l.contains("viewport-fit=cover") {
         let first = code
             .lines()
             .position(|line| lower(line).contains("env(safe-area-inset"))
@@ -1984,12 +2015,13 @@ fn check_gs_dev_tool(code: &str) -> Vec<Hit> {
 
 fn check_gs_never_completes(code: &str) -> Vec<Hit> {
     let l = lower(code);
-    if !(l.contains("oncomplete") && (l.contains("repeat: -1") || l.contains("repeat:-1") || l.contains("repeat: infinity"))) {
+    let has_oncomplete = code.lines().any(|line| has_token(&lower(line), "oncomplete"));
+    if !(has_oncomplete && (l.contains("repeat: -1") || l.contains("repeat:-1") || l.contains("repeat: infinity"))) {
         return Vec::new();
     }
     let mut hits = Vec::new();
     each_line(code, |n, line| {
-        if !is_comment(line) && lower(line).contains("oncomplete") {
+        if !is_comment(line) && has_token(&lower(line), "oncomplete") {
             hits.push(hit_msg(n, line, "onComplete beside a repeat: -1 — the callback can never run".into()));
         }
     });
@@ -2004,7 +2036,7 @@ fn check_gs_eased_loop(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if infinite_line(&l) && l.contains("ease") && !file_has(&l, &["ease: \"none\"", "ease: 'none'", "ease:\"none\""]) {
+        if infinite_line(&l) && l.contains("ease") && !file_has(&l, &["ease: \"none\"", "ease: 'none'", "ease:\"none\"", "ease: \"linear\"", "ease: 'linear'"]) {
             hits.push(hit_msg(n, line, "infinite repeat with an ease — the seam becomes visible every loop; use ease: \"none\"".into()));
         }
     });
@@ -2167,7 +2199,7 @@ fn check_gs_ref_read_in_cleanup(code: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     each_line(code, |n, line| {
         let l = lower(line);
-        if l.contains("killtweensof") && l.contains(".current") {
+        if l.contains("killtweensof") && l.contains(".current") && !l.trim_start().starts_with("if (") {
             hits.push(hit_msg(n, line, "killTweensOf(ref.current) — React has already cleared .current at unmount; kill by selector or inside the context".into()));
         }
     });
@@ -2197,7 +2229,8 @@ fn check_gs_allocation_per_frame(code: &str) -> Vec<Hit> {
         }
         let l = lower(line);
         let alloc = file_has(&l, &["new vector3", "new vector2", "new color(", "new matrix4", "new quaternion", "new euler", "new three."]);
-        if alloc && near(code, n, 3, FRAME_CTX) {
+        let hoisted = file_has(&l, &["useref(", "usememo(", "usestate("]);
+        if alloc && !hoisted && near(code, n, 3, FRAME_CTX) {
             hits.push(hit_msg(n, line, "an object allocated every frame in Three.js — hoist the scratch Vector/Color/Matrix out of the loop".into()));
         }
     });
@@ -2259,7 +2292,7 @@ fn check_gs_stacked_from(code: &str) -> Vec<Hit> {
             return;
         }
         let l = lower(line);
-        if !(l.contains("from(") || l.contains("fromto(") || l.contains("from_to(")) {
+        if !(l.contains("from(") || l.contains("fromto(")) || l.contains("array.from(") {
             return;
         }
         // target selector/element strings on this line
@@ -2334,12 +2367,12 @@ pub static RULES: &[RuleDef] = &[
     RuleDef { id: "TM023", slug: "no-setstate-per-frame", severity: Severity::Warning, title: "No setState in per-frame handlers", message: "one render per frame blows the 16.7ms budget alone", fix: "write refs / motion values / shared values", source: "animation-performance/SKILL.md:127–140", check: check_setstate_per_frame },
     RuleDef { id: "TM024", slug: "will-change-sparingly", severity: Severity::Info, title: "will-change is temporary", message: "permanent will-change keeps layers and GPU memory around for nothing", fix: "will-change: transform, added right before the animation and dropped after", source: "animation-performance/SKILL.md:160–172", check: check_will_change },
     // ---- accessibility
-    RuleDef { id: "TM025", slug: "reduced-motion-required", severity: Severity::Warning, title: "Reduced motion ships with the animation", message: "motion without a prefers-reduced-motion path excludes users", fix: "fewer and gentler under prefers-reduced-motion: keep opacity/color (fade 0.2s ease), drop transform/position", source: "review-animations/STANDARDS.md:160–177", check: check_reduced_motion },
+    RuleDef { id: "TM025", slug: "reduced-motion-required", severity: Severity::Error, title: "Reduced motion ships with the animation", message: "motion without a prefers-reduced-motion path excludes users", fix: "fewer and gentler under prefers-reduced-motion: keep opacity/color (fade 0.2s ease), drop transform/position", source: "review-animations/STANDARDS.md:160–177", check: check_reduced_motion },
     RuleDef { id: "TM026", slug: "reduced-motion-not-zero", severity: Severity::Warning, title: "Reduced ≠ zero", message: "blanket animation:none removes all feedback", fix: "keep opacity/color feedback at fade 0.2s ease", source: "improve-animations/AUDIT.md:96", check: check_reduced_motion_zero },
     RuleDef { id: "TM027", slug: "hover-gate-touch", severity: Severity::Warning, title: "Gate :hover for touch", message: "ungated :hover motion sticks on touch devices", fix: "@media (hover: hover) and (pointer: fine); :active needs no gating", source: "mobile-native (Never Ship) + STANDARDS.md:167–169", check: check_hover_gate },
     RuleDef { id: "TM028", slug: "reduced-transparency-fallback", severity: Severity::Info, title: "Frost needs a fallback", message: "translucent surfaces ignoring prefers-reduced-transparency / prefers-contrast", fix: "offer a frost-free solid surface", source: "apple-design/SKILL.md:207–221", check: check_reduced_transparency },
     // ---- frequency & purpose
-    RuleDef { id: "TM029", slug: "no-keyboard-animation", severity: Severity::Warning, title: "Keyboard-initiated actions don't animate", message: "a disqualifier, not a judgment call — 100×/day reads as delay", fix: "instant state change (Raycast has no open animation and that is correct)", source: "review-animations/STANDARDS.md:9–14", check: check_keyboard_animation },
+    RuleDef { id: "TM029", slug: "no-keyboard-animation", severity: Severity::Error, title: "Keyboard-initiated actions don't animate", message: "a disqualifier, not a judgment call — 100×/day reads as delay", fix: "instant state change (Raycast has no open animation and that is correct)", source: "review-animations/STANDARDS.md:9–14", check: check_keyboard_animation },
     RuleDef { id: "TM030", slug: "no-stagger-high-frequency", severity: Severity::Error, title: "No stagger on high-frequency UI", message: "staggered dropdown/menu/palette items make the group feel slow", fix: "items appear together or not at all", source: "choreograph/SKILL.md (Hard Rule 2)", check: check_stagger_high_frequency },
     RuleDef { id: "TM031", slug: "no-fade-in-everything", severity: Severity::Warning, title: "Fade-ins on every section", message: "scroll reveals everywhere hold content back from fast scrollers", fix: "animate only where motion earns its place; reveal once ({ once: true })", source: "remove-animations/SKILL.md:60,87", check: check_fade_everything },
     RuleDef { id: "TM032", slug: "no-hover-scale-cards", severity: Severity::Info, title: "Hover scale on cards", message: "decoration on non-primary actions rarely survives the gate", fix: "color/opacity ≤150ms (scale belongs to the primary action only)", source: "remove-animations/SKILL.md:88,66–68", check: check_hover_scale_cards },
@@ -2684,6 +2717,42 @@ mod tests {
         // test files assert about popovers; they don't style them
         let r = rules_found("describe('x', () => { it('popover scales', () => { expect(popover).toBeTruthy(); }); });");
         assert!(!r.contains(&"TM008".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn round8_cluster_fixtures() {
+        // delays are waits; ambient loops are constant motion (TM004)
+        let r = rules_found(".x { animation-delay: 0.4s; }\n.y { animation: float 3s ease-in-out infinite; }");
+        assert!(!r.contains(&"TM004".to_string()), "{r:?}");
+        // class strings: flex/gap/select-none are not declarations (TM018/TM040)
+        let r = rules_found("className=\"flex gap-2 select-none text-sm\"");
+        assert!(!r.contains(&"TM018".to_string()), "{r:?}");
+        assert!(!r.contains(&"TM040".to_string()), "{r:?}");
+        // onTransitionComplete ≠ onComplete (GS004)
+        let r = rules_found("const p = { onTransitionComplete: done, repeat: -1 };");
+        assert!(!r.contains(&"GS004".to_string()), "{r:?}");
+        // env() in a .ts file cannot hold the meta tag (TM048)
+        assert!(!rules_found("const pad = 'env(safe-area-inset-bottom)';").contains(&"TM048".to_string()));
+        // app-shell min-height: 100dvh is correct usage (TM042)
+        assert!(!rules_found(".shell { min-height: 100dvh; }").contains(&"TM042".to_string()));
+        // const setTimer = … and dep arrays are not per-frame state (TM023)
+        let r = rules_found("useFrame(() => { requestAnimationFrame(step); });\nconst setTimer = getSetTimeout(w);\n}, [composer, setDpr])");
+        assert!(!r.contains(&"TM023".to_string()), "{r:?}");
+        // passive listeners cannot preventDefault (TM046)
+        assert!(!rules_found("window.addEventListener('touchmove', h, { passive: true });").contains(&"TM046".to_string()));
+        // assertions about absence are not animations (TM011)
+        let r = rules_found("expect(motion).not.toContain('@keyframes k');\n// drag");
+        assert!(!r.contains(&"TM011".to_string()), "{r:?}");
+        // useRef hoists the alloc (GS018)
+        let r = rules_found("useFrame(() => { spin(); });\nconst v3 = useRef(new Vector3(1, 1, 1));");
+        assert!(!r.contains(&"GS018".to_string()), "{r:?}");
+        // linear is the sanctioned loop ease (GS005)
+        let r = rules_found("gsap.to(a, { repeat: -1, ease: \"linear\" });");
+        assert!(!r.contains(&"GS005".to_string()), "{r:?}");
+        // guarded killTweensOf is correct (GS016)
+        assert!(!rules_found("if (rootRef.current) gsap.killTweensOf(rootRef.current);").contains(&"GS016".to_string()));
+        // Array.from( is not gsap.from( (GS022)
+        assert!(!rules_found("Array.from(grid.querySelectorAll('.tile'));").contains(&"GS022".to_string()));
     }
 
     #[test]
