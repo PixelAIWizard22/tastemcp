@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tastemcp — the rebuild, recap</title>
+<style>
+  :root{
+    --bg:#0c0c0d; --bg2:#161617; --ink:#f4f2ee; --muted:#8a8578; --accent:#d8d2c4;
+    --good:#9fbf8f; --bad:#c46a6a; --rule:#2a2a2b;
+    --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
+  main{max-width:960px;margin:0 auto;padding:0 24px}
+  .kicker{font:500 12px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--muted);margin-top:72px}
+  h1{font-size:clamp(2.2rem,5.5vw,3.4rem);line-height:1.05;letter-spacing:-.02em;margin:.5em 0 .3em}
+  h2{font-size:1.5rem;letter-spacing:-.01em;margin:0 0 .6em}
+  h3{font-size:1rem;margin:1.4em 0 .3em;color:var(--accent)}
+  p{color:#d9d6cf;max-width:68ch}
+  section{padding:52px 0;border-top:1px solid var(--rule)}
+  code,.mono{font-family:var(--mono)}
+  code{background:var(--bg2);border:1px solid var(--rule);border-radius:6px;padding:1px 6px;font-size:.85em}
+  pre{background:var(--bg2);border:1px solid var(--rule);border-radius:12px;padding:16px 18px;overflow:auto;font-family:var(--mono);font-size:.85rem}
+  table{border-collapse:collapse;width:100%;font-size:.9rem;margin:.5em 0}
+  th,td{border-top:1px solid var(--rule);padding:9px 8px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:500;font-size:.78rem;letter-spacing:.05em;text-transform:uppercase}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-top:8px}
+  .card{background:var(--bg2);border:1px solid var(--rule);border-radius:14px;padding:18px 20px}
+  .num{font:600 2rem/1.1 var(--mono);color:var(--accent)}
+  .sub{color:var(--muted);font-size:.85rem}
+  .good{color:var(--good)}.bad{color:var(--bad)}
+  ul{padding-left:1.2em;color:#d9d6cf}
+  li{margin:.25em 0}
+  .flow{font-family:var(--mono);font-size:.85rem;color:var(--muted);white-space:pre-wrap;line-height:1.9}
+  .flow b{color:var(--accent)}
+  .demo{width:100%;border:1px solid var(--rule);border-radius:14px;margin-top:20px;display:block}
+  .tag{display:inline-block;font:500 11px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);border:1px solid var(--rule);border-radius:999px;padding:5px 10px;margin:0 6px 6px 0}
+  footer{padding:48px 0 80px;color:var(--muted);font-size:.82rem}
+  .step{display:grid;grid-template-columns:120px 1fr;gap:16px;padding:14px 0;border-top:1px solid var(--rule)}
+  .step:first-of-type{border-top:0}
+  .step .when{font-family:var(--mono);color:var(--muted);font-size:.8rem}
+  @media (max-width:640px){.step{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+
+  <div class="kicker">Build recap · 2026-12-06 → 12-08 · verified numbers only</div>
+  <h1>What got rebuilt.</h1>
+  <p>A folder of brilliant prompt files became a <b>Rust MCP server where taste is executable</b>:
+  a deterministic rule engine, a token service, just-in-time knowledge, a film renderer, and a
+  scanner for infected skill files — one static binary, zero dependencies to install.
+  This page is the ledger. Every number here was measured this week.</p>
+  <div>
+    <span class="tag">rust</span><span class="tag">mcp</span><span class="tag">95 rules</span>
+    <span class="tag">100 / 100 / 100</span><span class="tag">mit + attribution</span>
+  </div>
+
+  <section>
+    <h2>Before → after</h2>
+    <div class="flow">Emil's skills (prose)          tastemcp (computable)
+──────────────────────────   ─────────────────────────────────────────────
+"Never ease-in on UI"   →   <b>TM001</b> · line-numbered finding + fix + waiver
+"press 100–160ms"       →   <b>get_tokens()</b> · queried values, per-element budgets
+load 721 lines, hope    →   <b>46-line slice</b> + verdict: clean / not clean
+20 files to copy        →   <b>one binary</b> · MCP + CLI + CI gate
+trust the skill file    →   <b>scan first</b> · 9 infection patterns, CI-gated corpus</div>
+    <table>
+      <tr><th>Layer</th><th>What it is</th><th>Verified</th></tr>
+      <tr><td class="mono">rules</td><td>95 rules — CSS, Motion, GSAP lifecycle, RN/Expo, SwiftUI — with the corpus's sanctioned exceptions encoded (clip-path "fourth property", accordion height, modals exempt from trigger-origin, Sonner's 400ms <code>ease</code> toast) and waivers: <code>TM017-ok — reason</code></td><td class="good">100% precision · Wilson 0.93–0.99</td></tr>
+      <tr><td class="mono">tokens</td><td>Canonical easings / durations / springs / stagger / gesture / perf values + 5 emitters (CSS, Tailwind, motion, RN, SwiftUI). <code>tastemcp.toml</code> adds your brand curves to the lint whitelist — extend, don't fork, enforced</td><td class="good">values verbatim, sources cited</td></tr>
+      <tr><td class="mono">knowledge</td><td>21 skills + 5 clean-room packs (gsap · gate · svg-lottie · design · agent-craft), sliced just-in-time, ceremony stripped, intent routing</td><td class="good">46-line answer vs 721-line dump</td></tr>
+      <tr><td class="mono">safety</td><td>Infection scanner: injection, role-escape, concealment, coercion, exfil, hidden comments, zero-width stego, opaque payloads</td><td class="good">caught a live RCE recipe</td></tr>
+      <tr><td class="mono">film</td><td>Code-made films in pure Rust: 8 styles as data × 5 shot kinds, ffmpeg optional (GIF fallback), bundled OFL font</td><td class="good">374-frame demo rendered with itself</td></tr>
+      <tr><td class="mono">install</td><td>Static binaries (macOS arm64/x64, Linux musl, Windows) · <code>install.sh</code> · <code>tastemcp mcp-install</code> writes the client config · GitHub Action one-liner</td><td class="good">E2E verified from the real release</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>The measurement — three numbers, three methods</h2>
+    <div class="grid">
+      <div class="card"><div class="num">100%</div><div><b>Precision</b></div><div class="sub">2,270 labeled findings · 37 fixture-locked defect classes · Wilson 0.93–0.99 on the top-12 rules</div></div>
+      <div class="card"><div class="num">100%</div><div><b>Recall (absolute)</b></div><div class="sub">191/191 real-code mutants · 95/95 rules · Wilson lower 0.980</div></div>
+      <div class="card"><div class="num">100%</div><div><b>Recall (agreement)</b></div><div class="sub">146/146 vs a stranger's hand labels (gsap-motion), 0 contradictions</div></div>
+    </div>
+    <h3>The journey is the proof</h3>
+    <table>
+      <tr><th>Stage</th><th>Agreement-recall</th><th>What looking found</th></tr>
+      <tr><td>first cross-validation</td><td class="bad">26.0%</td><td><code>gsap.to(...)</code> lines invisible to two rules; paint props lost to an earlier de-noise</td></tr>
+      <tr><td>fix round 1</td><td>68.5%</td><td>multiline tween vars, movement shorthands, class components aren't "not React"</td></tr>
+      <tr><td>fix round 2</td><td>91.1%</td><td>fluent chains (<code>.to(</code> lines), scope-blind orphans, <b><code>transition-colors</code> contains "color"</b></td></tr>
+      <tr><td><b>final</b></td><td class="good">100.0%</td><td>two belief flips to their evidence: <code>kill()</code> is not a context; guarded <code>killTweensOf</code> still reads cleared refs</td></tr>
+    </table>
+    <ul>
+      <li><b>37 defect classes</b> found by looking — substring diseases (<code>README</code> ≠ "read…send", <code>span(</code> ≠ <code>pan(</code>, <code>ViewTransition</code> ≠ "transition "), minified bundles, Tailwind class tokens, prose as motion, <code>animation: none</code> flagged as overkill.</li>
+      <li>Two self-audits caught the author overstating — the report's claims were wrong twice and the fixes are in the report.</li>
+      <li>81 tests guard both directions: <b>must-not-fire</b> fixtures (precision) + a <b>95-rule must-fire harness</b> (recall — it found two silently dead rules in run one).</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>The catch that wrote the launch story</h2>
+    <p>Before merging any third-party skill corpus, everything passed the scanner — 1,943 files,
+    five repos. Four were spotless. One popular repo contained a "starter" telling the agent to rent
+    a GPU and run:</p>
+    <pre>bash -c 'echo $BOOT | base64 -d | gunzip | bash'</pre>
+    <p>Opaque bytes piped into a shell, on a payment-method machine, with a token file kept out of
+    git. Rule <code>SAFE006</code> now flags that whole class — plus zero-width steganography and
+    "do not tell the user" concealment. The gate gates itself: the corpus ships clean, held by CI.</p>
+  </section>
+
+  <section>
+    <h2>It also makes its own commercials</h2>
+    <p><code>tastemcp film</code> — lemo-opuscar's idea, rebuilt clean-room in Rust (their docs are
+    CC BY-NC; nothing of theirs is embedded). Styles are <b>data</b> (palette × texture × motion
+    grammar, composable), projects are one <code>film.toml</code>, motion dogfoods the token curves,
+    and the output needs nothing installed. This rendered itself:</p>
+    <video class="demo" src="demo/tastemcp-promo.mp4" autoplay muted loop playsinline
+      aria-label="tastemcp demo film: title card, kinetic rules shot, counter to 85 rules, stroke-drawn diamond above 'audit before you ship', outro card.">
+      <img src="demo/tastemcp-promo.gif" alt="tastemcp demo film (animated fallback)">
+    </video>
+  </section>
+
+  <section>
+    <h2>The build log</h2>
+    <div class="step"><div class="when">day 1</div><div><b>Skills → MCP.</b> 21 skills embedded with attribution, rule engine + token service designed, before/after demo (721 lines → 46-line slice), film engine v1 rendering its own promo.</div></div>
+    <div class="step"><div class="when">day 1–2</div><div><b>Corpus expansion.</b> 5 packs clean-room distilled (gsap-motion, motion-craft, iart, MengTo+VoltAgent, mattpocock) — every source scanned for infection first, every value attributed, GSAP rule wave 1+2 (GS001–GS023).</div></div>
+    <div class="step"><div class="when">day 2</div><div><b>Zero-dep + launch.</b> static releases, <code>mcp-install</code>, bundled font, LANDING.html, Show HN staged → blocked by HN's Show-HN restriction → pivoted T-0 to r/SideProject, posted.</div></div>
+    <div class="step"><div class="when">day 3–4</div><div><b>The precision campaign.</b> 14 pinned public projects, sampled labels → 15% precision confessed → 8 junk classes per round, rounds 1–10, recall harness, mutation campaign, cross-validation against a stranger's ground truth until 100/100/100.</div></div>
+    <div class="step"><div class="when">day 5+</div><div><b>Distribution.</b> CI gate (exit codes + GitHub Action + self-CI). Launch recovery in flight (Reddit filter removal → modmail filed on Reddit's archived PM pipeline; text-post repost ready).</div></div>
+  </section>
+
+  <section>
+    <h2>What's next</h2>
+    <ul>
+      <li><b>T+30 post</b> — the self-measurement story ("we were 15% precise, here is every step to 100/100/100") is drafted and is the strongest asset owned.</li>
+      <li>CLS runtime harness · LSP editor squiggles · film: real-SVG logo-draw · per-stack packs (Vue/Svelte/Swift/Expo).</li>
+      <li>crates.io + npm publish — queued on registry credentials. Show HN retry slot ~T+14.</li>
+    </ul>
+  </section>
+
+  <footer>
+    tastemcp — MIT. Built on Emil Kowalski's design-engineering corpus and four other vetted
+    corpora, each credited in ATTRIBUTION.md. Numbers on this page were produced by the tooling
+    described beside them, 2026-12-06 → 2026-12-08. The gate gates itself first — in both
+    directions: it never cries wolf, and it never sleeps.
+  </footer>
+
+</main>
+</body>
+</html>

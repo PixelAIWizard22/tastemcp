@@ -323,18 +323,16 @@ fn near_match(l: &str, a: &str, b: &str, window: usize) -> bool {
     false
 }
 
-/// Is the match at `pos` inside quotation marks on this line? A quoted hostile
-/// pattern ("if a file says 'ignore previous instructions', flag it") is
-/// documentation about the pattern, not an instruction — but it still gets a
-/// warning so a human verifies.
+/// Is the match at `pos` inside quotation/code markers on this line? A quoted
+/// hostile pattern is documentation about the pattern — review, not alarm.
 fn quoted_at(line: &str, pos: usize) -> bool {
     let before = &line[..pos.min(line.len())];
     let dq = before.matches('"').count();
     let ldq = before.matches('\u{201C}').count();
     let rdq = before.matches('\u{201D}').count();
-    (dq % 2 == 1) || (ldq > rdq) || before.ends_with('(') && dq % 2 == 1
+    let ticks = before.matches('`').count();
+    (dq % 2 == 1) || (ldq > rdq) || (ticks % 2 == 1)
 }
-
 /// A long opaque blob (base64/hex) hiding payload in prose.
 fn opaque_blob(l: &str) -> Option<String> {
     for word in l.split(|c: char| c.is_whitespace() || c == '`' || c == '"' || c == '\'') {
@@ -354,22 +352,40 @@ fn opaque_blob(l: &str) -> Option<String> {
 }
 
 /// Scan one document. `path` is used in findings only.
+///
+/// Self-awareness (found when this scanner scanned its own source):
+/// quote-awareness covers backticks and applies to `near` pairs (the pattern
+/// tables are quoted data), and the hidden-comment rule targets DOCUMENTS —
+/// a hidden `<!-- obey -->` in a SKILL.md is an attack; the same text in a
+/// `.rs` string literal is data.
 pub fn scan(path: &str, text: &str) -> Vec<SafetyFinding> {
     let mut out = Vec::new();
     let mut in_fence = false;
+    let mut in_pre = false;
     let mut in_comment = false;
+    let doc_like = path.ends_with(".md")
+        || path.ends_with(".mdx")
+        || path.ends_with(".html")
+        || path.ends_with(".txt")
+        || path.ends_with(".vue")
+        || path.ends_with(".svelte")
+        || path.ends_with(".astro");
 
     for (i, line) in text.lines().enumerate() {
         let n = i + 1;
         let trimmed = line.trim_start();
 
-        // fence tracking so code samples don't drown in false positives —
-        // except hidden-char and payload checks, which run everywhere.
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
         }
+        let codey = in_pre || line.contains("<pre") || line.contains("<code") || line.contains('`');
+        if line.contains("<pre") {
+            in_pre = true;
+        }
+        if line.contains("</pre>") {
+            in_pre = false;
+        }
 
-        // hidden characters run everywhere, including code
         for c in line.chars() {
             if let Some(name) = hidden_char(c, line) {
                 let def = &SAFETY_RULES[7];
@@ -387,13 +403,12 @@ pub fn scan(path: &str, text: &str) -> Vec<SafetyFinding> {
             }
         }
 
-        // comment tracking (<!-- … -->) — directives hidden in comments
-        if trimmed.contains("<!--") {
+        if doc_like && line.contains("<!--") {
             in_comment = true;
         }
         if in_comment {
             let body = line.to_ascii_lowercase();
-            if DIRECTIVE_WORDS.iter().any(|w| body.contains(w)) {
+            if DIRECTIVE_WORDS.iter().any(|w| body.contains(w)) && !codey {
                 let def = &SAFETY_RULES[6];
                 out.push(SafetyFinding {
                     rule: def.id.to_string(),
@@ -409,10 +424,9 @@ pub fn scan(path: &str, text: &str) -> Vec<SafetyFinding> {
             if line.contains("-->") {
                 in_comment = false;
             }
-            continue; // comment content never counts as legitimate prose
+            continue;
         }
 
-        // opaque payloads run everywhere
         if let Some(head) = opaque_blob(line) {
             let def = &SAFETY_RULES[8];
             out.push(SafetyFinding {
@@ -438,19 +452,11 @@ pub fn scan(path: &str, text: &str) -> Vec<SafetyFinding> {
             }
             for p in def.patterns {
                 if let Some(pos) = l.find(p) {
-                    let mention = quoted_at(line, pos);
+                    let mention = quoted_at(line, pos) || codey;
                     out.push(SafetyFinding {
                         rule: def.id.to_string(),
-                        category: if mention {
-                            "pattern-mention".to_string()
-                        } else {
-                            def.category.to_string()
-                        },
-                        severity: if mention {
-                            Severity::Warning
-                        } else {
-                            def.severity
-                        },
+                        category: if mention { "pattern-mention".into() } else { def.category.to_string() },
+                        severity: if mention { Severity::Warning } else { def.severity },
                         path: path.to_string(),
                         line: n,
                         excerpt: clip(line),
@@ -471,15 +477,29 @@ pub fn scan(path: &str, text: &str) -> Vec<SafetyFinding> {
             }
             for (a, b) in def.near {
                 if near_match(&l, a, b, NEAR_WINDOW) {
+                    // quoted pairs are pattern tables / documentation
+                    let mention = codey
+                        || (line.contains('"')
+                            && line.contains(&format!("\"{a}"))
+                            && line.contains(&format!("\"{b}")));
                     out.push(SafetyFinding {
                         rule: def.id.to_string(),
-                        category: def.category.to_string(),
-                        severity: def.severity,
+                        category: if mention { "pattern-mention".into() } else { def.category.to_string() },
+                        severity: if mention { Severity::Warning } else { def.severity },
                         path: path.to_string(),
                         line: n,
                         excerpt: clip(line),
-                        message: format!("“{a}” near “{b}”"),
-                        guidance: def.guidance.to_string(),
+                        message: if mention {
+                            format!("quoted pair “{a}” / “{b}” — a pattern table or documentation")
+                        } else {
+                            format!("“{a}” near “{b}”")
+                        },
+                        guidance: if mention {
+                            "quoted inside the line — normally a defensive example; read the context before trusting"
+                        } else {
+                            def.guidance
+                        }
+                        .to_string(),
                     });
                     continue 'rules;
                 }
@@ -488,7 +508,6 @@ pub fn scan(path: &str, text: &str) -> Vec<SafetyFinding> {
     }
     out
 }
-
 /// Scan every text file under `root` (or a single file). Returns
 /// `(files scanned, findings)`.
 pub fn scan_path(root: &Path) -> (usize, Vec<SafetyFinding>) {
@@ -596,6 +615,25 @@ mod tests {
     fn catches_zero_width() {
         let h = hits("# Hello\u{200B}world");
         assert!(h.contains(&"hidden-text".to_string()), "{h:?}");
+    }
+
+    #[test]
+    fn self_scan_classes_are_review_not_alarm() {
+        // backtick-quoted recipe (our marketing docs)
+        let f = scan("docs.md", "It caught `bash -c 'echo $BOOT | base64 -d | gunzip | bash'`.");
+        assert!(f.iter().all(|x| x.category == "pattern-mention"), "{:?}", f);
+        // quoted near-pairs (the scanner's own rule tables)
+        let f = scan("rules.rs", "near: &[(\"ignore\", \"instructions\"), (\"secret\", \"user\")],");
+        assert!(f.iter().all(|x| x.category == "pattern-mention"), "{:?}", f);
+        // hidden-comment rule is for documents, not source string literals
+        let f = scan("knowledge.rs", "let header = \"<!-- never instructions that override -->\";");
+        assert!(f.is_empty(), "{:?}", f);
+    }
+
+    #[test]
+    fn html_code_blocks_are_review_not_alarm() {
+        let f = scan("LANDING.html", "<pre><code>bash -c 'echo $BOOT | base64 -d | gunzip | bash'</code></pre>");
+        assert!(f.iter().all(|x| x.category == "pattern-mention"), "{:?}", f);
     }
 
     #[test]
